@@ -1,0 +1,131 @@
+
+# --------------------------------------------------
+# 1. IMAGE PROCESSING PIPELINE
+# --------------------------------------------------
+
+pipeline image_processing {
+  load_image
+      -> blur
+      -> threshold
+      -> save_image
+}
+
+task load_image(path: str) -> matrix<u8> {
+    ...
+}
+
+task blur(input: matrix<u8>) -> matrix<u8>
+    depends_on load_image: {
+        ...
+    }
+
+task threshold(input: matrix<u8>, t: u8) -> matrix<u8>
+    depends_on blur: {
+        ...
+    }
+
+task save_image(image: matrix<u8>, path: str)
+    depends_on threshold: {
+        ...
+    }
+
+
+# --------------------------------------------------
+# 2. HISTOGRAM (GPU HEAVY)
+# --------------------------------------------------
+
+task histogram(input: array<u32>) -> array<u32> on gpu {
+    map(input) -> bins
+    reduce(bins)
+}
+
+
+# --------------------------------------------------
+# 3. PREFIX SUM (SCAN)
+# --------------------------------------------------
+
+task prefix_sum(input: array<u32>) -> array<u32> on gpu {
+    ...
+}
+
+
+# --------------------------------------------------
+# 4. MIXED CPU–GPU PIPELINE
+# --------------------------------------------------
+
+pipeline data_process {
+  x = histogram(img) on gpu;
+  y = smooth(x) on cpu;
+  z = normalize(y);
+  return z;
+}
+
+
+# --------------------------------------------------
+# 5. CONVOLUTION (GPU)
+# --------------------------------------------------
+
+task convolve(input: matrix<f32>, kernel: matrix<f32>) -> matrix<f32> on gpu {
+    stencil(input, kernel)
+}
+
+
+# --------------------------------------------------
+# 6. MAP + REDUCE
+# --------------------------------------------------
+
+task compute_stats(data: array<f32>) -> f32 {
+    squared = map(data) -> x * x
+    result = reduce(squared) -> sum
+}
+
+
+# --------------------------------------------------
+# 7. COMPLEX DAG (PARALLEL BRANCHES)
+# --------------------------------------------------
+
+task A(...) -> ...
+task B(...) -> ... depends_on A
+task C(...) -> ... depends_on A
+task D(...) -> ... depends_on B, C
+
+pipeline complex_graph {
+  A -> {B, C} -> D
+}
+
+
+# --------------------------------------------------
+# 8. SMALL TASK (CPU PREFERRED)
+# --------------------------------------------------
+
+task filter_small(data: array<u8>) -> array<u8> on cpu {
+    ...
+}
+
+
+# --------------------------------------------------
+# 9. STREAM / CHUNK PROCESSING
+# --------------------------------------------------
+
+task process_chunk(chunk: array<f32>) -> array<f32> on gpu {
+    ...
+}
+
+pipeline stream_processing {
+  chunks = split(data)
+  results = map(chunks) -> process_chunk
+  return merge(results)
+}
+
+
+# --------------------------------------------------
+# 10. STRESS TEST (MANY SMALL TASKS)
+# --------------------------------------------------
+
+task tiny_op(x: u32) -> u32 {
+    return x + 1
+}
+
+pipeline stress_test {
+  results = map(large_array) -> tiny_op
+}
