@@ -34,7 +34,7 @@ task save_image(image: matrix<u8>, path: str)
 # 2. HISTOGRAM (GPU HEAVY)
 # --------------------------------------------------
 
-task histogram(input: array<u32>) -> array<u32> on gpu {
+task histogram(input: array<u32>) -> array<u32> @gpu {
     map(input) -> bins
     reduce(bins)
 }
@@ -44,7 +44,7 @@ task histogram(input: array<u32>) -> array<u32> on gpu {
 # 3. PREFIX SUM (SCAN)
 # --------------------------------------------------
 
-task prefix_sum(input: array<u32>) -> array<u32> on gpu {
+task prefix_sum(input: array<u32>) -> array<u32> @cpu {
     ...
 }
 
@@ -65,7 +65,7 @@ pipeline data_process {
 # 5. CONVOLUTION (GPU)
 # --------------------------------------------------
 
-task convolve(input: matrix<f32>, kernel: matrix<f32>) -> matrix<f32> on gpu {
+task convolve(input: matrix<f32>, kernel: matrix<f32>) -> matrix<f32> @gpu {
     stencil(input, kernel)
 }
 
@@ -98,7 +98,7 @@ pipeline complex_graph {
 # 8. SMALL TASK (CPU PREFERRED)
 # --------------------------------------------------
 
-task filter_small(data: array<u8>) -> array<u8> on cpu {
+task filter_small(data: array<u8>) -> array<u8> @cpu {
     ...
 }
 
@@ -107,7 +107,7 @@ task filter_small(data: array<u8>) -> array<u8> on cpu {
 # 9. STREAM / CHUNK PROCESSING
 # --------------------------------------------------
 
-task process_chunk(chunk: array<f32>) -> array<f32> on gpu {
+task process_chunk(chunk: array<f32>) -> array<f32> @gpu {
     ...
 }
 

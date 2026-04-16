@@ -6,6 +6,8 @@ pub const Token = struct {
 };
 
 pub const TokenKind = enum(u8) {
+    Identifier,
+
     String,
     Number, //f32,i32 //TODO: rework this
     Matrix,
@@ -36,13 +38,42 @@ pub const TokenKind = enum(u8) {
 
     // bad tokens
     EOF,
-    BadToken,
 
-    pub fn IsKeyWord(self: TokenKind) bool {
-        return switch (self) {
-            .OnCPU, .OnGPU, .Task, .DependsOn, .FallbackCPU, .Array, .Matrix, .String => return true,
-            else => false,
-        };
+    /// _keyworads tracks all keys in HTO language, it shouldn't be used outside TokenKind
+    const _keywords = std.StaticStringMap(TokenKind).initComptime(.{
+        // Types
+        .{ "string", .String },
+        .{ "number", .Number },
+        .{ "matrix", .Matrix },
+        .{ "array", .Array },
+
+        // Symbols
+        .{ ")", .RightParenthesis },
+        .{ "(", .LeftParenthesis },
+        .{ "}", .RightBrace },
+        .{ "{", .LeftBrace },
+        .{ ">", .RightAngleBracket },
+        .{ "<", .LeftAngleBracket },
+        .{ "->", .Arrow },
+        .{ ":", .Colon },
+
+        // Keywords
+        .{ "@gpu", .OnGPU },
+        .{ "@cpu", .OnCPU },
+        .{ "@@cpu", .FallbackCPU },
+        .{ "task", .Task },
+        .{ "dependsOn", .DependsOn },
+
+        //
+        .{ "identifier", .Identifier },
+    });
+
+    pub fn IsKeyWord(word: []const u8) bool {
+        return _keywords.get(word) != null;
+    }
+
+    pub fn FromStr(word: []u8) ?TokenKind {
+        return _keywords.get(word);
     }
 
     pub fn Symbol(self: TokenKind) []const u8 {
@@ -50,13 +81,23 @@ pub const TokenKind = enum(u8) {
             .Arrow => "->",
             .Colon => ":",
             .Comment => "#",
+            .OnCPU => "@cpu",
+            .OnGPU => "@gpu",
+            .DependsOn => "depends_on",
+            .Number => "number",
+            .String => "string",
+            .Array => "array",
+            .Matrix => "matrix",
+            .Task => "task",
             .RightBrace => "}",
             .LeftBrace => "{",
-            .RightAngleBracket => "<",
-            .LeftAngleBracket => ">",
-            .RightParenthesis => "(",
-            .LeftParenthesis => ")",
-            else => "None", //TODO:
+            .RightAngleBracket => ">",
+            .LeftAngleBracket => "<",
+            .RightParenthesis => ")",
+            .LeftParenthesis => "(",
+            .FallbackCPU => "@@cpu",
+            .Identifier => "identifier",
+            .EOF => "eof",
         };
     }
 };

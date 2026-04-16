@@ -17,9 +17,10 @@ pub fn Run() !void {
 
     // dump read text
     const tokens = try scanner.Scan();
-    for (tokens.items) |token| {
-        std.debug.print("len={d} \n Token={s}\n", .{ tokens.items.len, token.kind.Symbol() });
-    }
+    _ = tokens; // autofix
+    // for (tokens.items) |token| {
+    //     std.debug.print("token={s}\n", .{token.kind.Symbol()});
+    // }
 }
 
 fn open_read_file(allocator: std.mem.Allocator) ![]u8 {
