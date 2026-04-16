@@ -1,6 +1,8 @@
 const std = @import("std");
+const log = std.log.scoped(.root);
 
 const Lexer = @import("./lexer/lexer.zig").Lexer;
+const Parser = @import("./parser/parser.zig").Parser;
 
 // Thoughts: I should use ArenaAllocator when initializing the Lexer,Parser, IR and other modules
 // so that when we exit the program we can deinit at once
@@ -14,13 +16,14 @@ pub fn Run() !void {
 
     // create the lexer.
     const scanner = try Lexer.Init(allocator, source);
+    // const parser = try Parser.Init(allocator, scanner);
+    // _ = parser; // autofix
 
     // dump read text
     const tokens = try scanner.Scan();
-    _ = tokens; // autofix
-    // for (tokens.items) |token| {
-    //     std.debug.print("token={s}\n", .{token.kind.Symbol()});
-    // }
+    for (tokens.items) |token| {
+        log.info("token={any}", .{token.kind});
+    }
 }
 
 fn open_read_file(allocator: std.mem.Allocator) ![]u8 {

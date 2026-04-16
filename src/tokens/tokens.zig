@@ -68,10 +68,6 @@ pub const TokenKind = enum(u8) {
         .{ "identifier", .Identifier },
     });
 
-    pub fn IsKeyWord(word: []const u8) bool {
-        return _keywords.get(word) != null;
-    }
-
     pub fn FromStr(word: []u8) ?TokenKind {
         return _keywords.get(word);
     }
