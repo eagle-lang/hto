@@ -12,10 +12,10 @@ pub const Lexer = struct {
     _source: []u8,
 
     /// current cursors tracking
-    _currChar: u64,
+    _currCursor: u64,
 
     /// next cursor for peeking
-    _nextChar: u64,
+    _nextCursor: u64,
 
     /// list of all scanned tokens
     _tokens: std.ArrayList(Token),
@@ -30,7 +30,7 @@ pub const Lexer = struct {
         const lexer = try allocator.create(Lexer);
         const list = try std.ArrayList(Token).initCapacity(allocator, 0);
 
-        lexer.* = .{ ._source = input, ._currChar = 0, ._nextChar = 1, ._tokens = list, ._allocator = allocator, .span = .{
+        lexer.* = .{ ._source = input, ._currCursor = 0, ._nextCursor = 1, ._tokens = list, ._allocator = allocator, .span = .{
             .line = 0,
             .column = 0,
         } };
@@ -41,7 +41,7 @@ pub const Lexer = struct {
     /// Scan produces tokens of type `Token` from the input source
     pub fn Scan(self: *Lexer) TokenErrors!std.ArrayList(Token) {
         while (!self.is_at_the_end()) {
-            const val = self._source[self._currChar];
+            const val = self._source[self._currCursor];
             try switch (val) {
                 ' ',
                 '\n',
@@ -120,7 +120,7 @@ pub const Lexer = struct {
     }
 
     fn is_at_the_end(self: *Lexer) bool {
-        return self._currChar == self._source.len;
+        return self._currCursor == self._source.len;
     }
 
     fn scan_device_hints() void {}
@@ -146,8 +146,8 @@ pub const Lexer = struct {
         var text: std.ArrayList(u8) = .empty;
 
         // eat characters till we reach a whitespace
-        while (self.is_letter(self._source[self._currChar])) {
-            try text.append(self._allocator, self._source[self._currChar]);
+        while (self.is_letter(self._source[self._currCursor])) {
+            try text.append(self._allocator, self._source[self._currCursor]);
             self.next();
         }
 
@@ -172,18 +172,18 @@ pub const Lexer = struct {
     }
 
     fn next(self: *Lexer) void {
-        if (self._currChar >= self._source.len) {
-            self._currChar = 0;
-            self._nextChar = 0;
+        if (self._currCursor >= self._source.len) {
+            self._currCursor = 0;
+            self._nextCursor = 0;
             return;
         }
 
-        self._currChar = self._nextChar;
-        self._nextChar += 1;
+        self._currCursor = self._nextCursor;
+        self._nextCursor += 1;
     }
 
     fn peek(self: *const Lexer) u8 {
-        return self._source[self._nextChar];
+        return self._source[self._nextCursor];
     }
 };
 
