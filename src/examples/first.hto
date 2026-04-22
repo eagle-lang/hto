@@ -1,1 +1,0 @@
-task loadImage(path: str) -> matrix<number> @gpu @@cpu {}

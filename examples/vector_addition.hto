@@ -1,0 +1,26 @@
+task load_a() @cpu {
+
+}
+
+
+
+task load_b() @cpu {
+
+}
+
+task @gpu vec_add(x: array<f32> y: array<f32>) 
+  -> array<f3>
+{
+  return map(x y) -> (x y) -> x  y
+}
+
+task save() @cpu {
+
+}
+
+pipeline vector_addition {
+  load_a
+    -> load_b
+    -> vec_add
+    -> save
+}

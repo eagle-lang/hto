@@ -1,14 +1,36 @@
 const std = @import("std");
 
+pub const TToken = @This();
+
 pub const Token = struct {
-    kind: TokenKind,
-    Raw: []const u8,
+    _kind: TokenKind,
+    _raw: []const u8,
+
+    pub fn Init(kind: TokenKind, raw: []const u8) Token {
+        return .{ ._kind = kind, ._raw = raw };
+    }
+
+    pub fn Kind(self: Token) TokenKind {
+        return self._kind;
+    }
+
+    pub fn Literal(self: Token) []const u8 {
+        return self._raw;
+    }
 };
 
-pub const TokenKind = enum(u8) {
-    Identifier,
+pub const TokenKind = union(enum) {
+    Identifier: []const u8,
 
     String,
+
+    // number types
+    F64: f64,
+    F32: f32,
+    U8: u8,
+    U32: u32,
+    U64: u64,
+
     Number, //f32,i32 //TODO: rework this
     Matrix,
     Array,
@@ -33,6 +55,9 @@ pub const TokenKind = enum(u8) {
     Task,
     DependsOn,
 
+    // pipeline
+    Pipeline,
+
     // comment
     Comment,
 
@@ -43,6 +68,11 @@ pub const TokenKind = enum(u8) {
     const _keywords = std.StaticStringMap(TokenKind).initComptime(.{
         // Types
         .{ "string", .String },
+        .{ "f32", TokenKind{ .F32 = 0 } },
+        .{ "u32", TokenKind{ .U32 = 0 } },
+        .{ "f64", TokenKind{ .F64 = 0 } },
+        .{ "u64", TokenKind{ .U64 = 0 } },
+        .{ "u8", TokenKind{ .U8 = 0 } },
         .{ "number", .Number },
         .{ "matrix", .Matrix },
         .{ "array", .Array },
@@ -63,9 +93,10 @@ pub const TokenKind = enum(u8) {
         .{ "@@cpu", .FallbackCPU },
         .{ "task", .Task },
         .{ "dependsOn", .DependsOn },
+        .{ "pipeline", .Pipeline },
 
         //
-        .{ "identifier", .Identifier },
+        .{ "identifier", TokenKind{ .Identifier = "" } },
     });
 
     pub fn FromStr(word: []u8) ?TokenKind {
@@ -80,7 +111,12 @@ pub const TokenKind = enum(u8) {
             .OnCPU => "@cpu",
             .OnGPU => "@gpu",
             .DependsOn => "depends_on",
-            .Number => "number",
+            .Number => "number", //TODO: remove later
+            .F32 => "f32",
+            .F64 => "f64",
+            .U8 => "u8",
+            .U32 => "u32",
+            .U64 => "u64",
             .String => "string",
             .Array => "array",
             .Matrix => "matrix",
@@ -93,6 +129,7 @@ pub const TokenKind = enum(u8) {
             .LeftParenthesis => "(",
             .FallbackCPU => "@@cpu",
             .Identifier => "identifier",
+            .Pipeline => "pipeline",
             .EOF => "eof",
         };
     }

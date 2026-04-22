@@ -1,0 +1,6 @@
+pipeline image_processing {
+  load_image
+      -> blur
+      -> threshold
+      -> save_image
+}
