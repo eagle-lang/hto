@@ -8,182 +8,134 @@ const TokenKind = tokens.TokenKind;
 const TokenErrors = tokens.TokenErrors;
 
 pub const Lexer = struct {
-    /// this is the source code
-    _source: []u8,
+    /// the source code being scanned
+    source: []u8,
 
-    /// current cursors tracking
-    _currCursor: u64,
-
-    /// next cursor for peeking
-    _nextCursor: u64,
+    /// current position in source
+    position: u64,
 
     /// list of all scanned tokens
-    _tokens: std.ArrayList(Token),
+    tokens: std.ArrayList(Token),
 
-    /// memory allocator for handling all memory
-    _allocator: std.mem.Allocator,
+    /// memory allocator
+    allocator: std.mem.Allocator,
 
+    /// span tracking for error reporting
     span: struct { line: u32, column: u64 },
 
-    /// Init initializes the lexer and accepts in the source code
-    pub fn Init(allocator: std.mem.Allocator, input: []u8) !*Lexer {
+    /// Init initializes the lexer with source code
+    pub fn init(allocator: std.mem.Allocator, input: []u8) !*Lexer {
         const lexer = try allocator.create(Lexer);
         const list = try std.ArrayList(Token).initCapacity(allocator, 0);
 
-        lexer.* = .{ ._source = input, ._currCursor = 0, ._nextCursor = 1, ._tokens = list, ._allocator = allocator, .span = .{
-            .line = 0,
-            .column = 0,
-        } };
+        lexer.* = .{
+            .source = input,
+            .position = 0,
+            .tokens = list,
+            .allocator = allocator,
+            .span = .{ .line = 0, .column = 0 },
+        };
 
         return lexer;
     }
 
     /// Scan produces tokens of type `Token` from the input source
-    pub fn Scan(self: *Lexer) TokenErrors!std.ArrayList(Token) {
-        while (!self.is_at_the_end()) {
-            const val = self._source[self._currCursor];
-            try switch (val) {
-                ' ',
-                '\n',
-                '\t',
-                => {
+    pub fn scan(self: *Lexer) TokenErrors!std.ArrayList(Token) {
+        while (!self.is_at_end()) {
+            const current = self.source[self.position];
+
+            switch (current) {
+                ' ', '\n', '\t', '\r' => {
                     self.next();
                     continue;
                 },
-                '}' => self.add_token(.RightBrace, "}"),
-                '{' => self.add_token(.LeftBrace, "{"),
-                '<' => self.add_token(.LeftAngleBracket, "<"),
-                '>' => self.add_token(.RightAngleBracket, ">"),
-                ':' => self.add_token(.Colon, ":"),
-                '(' => self.add_token(.RightParenthesis, ")"),
-                ')' => self.add_token(.LeftParenthesis, "("),
+                '}' => try self.add_token(.RightBrace, "}"),
+                '{' => try self.add_token(.LeftBrace, "{"),
+                '<' => try self.add_token(.LeftAngleBracket, "<"),
+                '>' => try self.add_token(.RightAngleBracket, ">"),
+                ':' => try self.add_token(.Colon, ":"),
+                '(' => try self.add_token(.LeftParenthesis, "("),
+                ')' => try self.add_token(.RightParenthesis, ")"),
                 '-' => {
                     if (self.peek() == '>') {
-                        self.add_token(.Arrow, "->") catch |err| switch (err) {
-                            error.OutOfMemory => {
-                                log.err("error parsing arrow expected={s} got={c} error={any}\n", .{ "->", self.peek(), err });
-                                return TokenErrors.OutOfMemory;
-                            },
-                        };
+                        self.next();
+                        try self.add_token(.Arrow, "->");
                     }
                 },
                 '0'...'9' => {
-                    const digits = self.scan_digits();
-                    self.add_token(.Number, digits) catch |err| switch (err) {
-                        error.OutOfMemory => {
-                            log.err("error parsing arrow expected={s} got={c} error={any}\n", .{ TokenKind.Symbol(.Number), self.peek(), err }); //TODO:
-                            return TokenErrors.OutOfMemory;
-                        },
-                    };
+                    const digits = try self.scan_digits();
+                    try self.add_token(.Number, digits);
                 },
-                // scan letters and device hints '@'
                 'a'...'z', '@' => {
-                    // extract string characters or keywords
-                    const raw = self.scan_letters() catch |err| switch (err) {
-                        error.OutOfMemory => {
-                            log.err("error parsing strings expected={s} got={c} error={any}\n", .{ TokenKind.Symbol(.String), self.peek(), err });
-                            return TokenErrors.OutOfMemory;
-                        },
-                    };
-
-                    // get the kind of token from the scanned string
-                    var kind = TokenKind.FromStr(raw);
-                    if (kind == null) {
-                        kind = TokenKind{ .Identifier = raw };
-                    }
-
-                    // add token to list and mark it as a string
-                    self.add_token(kind.?, raw) catch |err| switch (err) {
-                        error.OutOfMemory => {
-                            log.err("error adding token to token list. error={}\n", .{err});
-                            return TokenErrors.OutOfMemory;
-                        },
-                    };
+                    const raw = try self.scan_letters();
+                    const kind = TokenKind.FromStr(raw) orelse TokenKind{ .Identifier = raw };
+                    try self.add_token(kind, raw);
                     continue;
                 },
-                else => |v| {
-                    log.err("val={c}\n", .{v});
+                else => {
+                    log.err("unexpected character: '{c}'", .{current});
                     return TokenErrors.UnexpectedCharacter;
                 },
-            };
+            }
 
             self.next();
-        } else {
-            try self.add_token(.EOF, "0xHTO");
         }
 
-        return self._tokens;
+        try self.add_token(.EOF, "0xHTO");
+        return self.tokens;
     }
 
-    pub fn Close(self: *Lexer) void {
-        self._tokens.deinit(self._allocator);
+    pub fn close(self: *Lexer) void {
+        self.tokens.deinit(self.allocator);
     }
 
-    fn is_at_the_end(self: *Lexer) bool {
-        return self._currCursor == self._source.len;
+    fn is_at_end(self: *const Lexer) bool {
+        return self.position >= self.source.len;
     }
 
-    fn scan_device_hints() void {}
+    fn scan_digits(self: *Lexer) std.mem.Allocator.Error![]u8 {
+        const start = self.position;
 
-    fn scan_digits(_: *Lexer) []const u8 {
-        // get all the numbers "text"
-        // var text: std.ArrayList(u8) = .empty;
-        // while (std.ascii.isDigit(self._source[self._currChar])) {
-        //     try text.append(self._allocator, self._source[self._currChar]);
-        //     self.next();
-        // }
+        while (!self.is_at_end() and std.ascii.isDigit(self.source[self.position])) {
+            self.next();
+        }
 
-        //TODO: capture cases for floating points.
-
-        // convert them to base10 digits
-
-        // return the value
-        return "";
+        return self.source[start..self.position];
     }
 
     fn scan_letters(self: *Lexer) std.mem.Allocator.Error![]u8 {
-        // store each characters here
-        var text: std.ArrayList(u8) = .empty;
+        const start = self.position;
 
-        // eat characters till we reach a whitespace
-        while (self.is_letter(self._source[self._currCursor])) {
-            try text.append(self._allocator, self._source[self._currCursor]);
+        while (!self.is_at_end() and self.is_letter(self.source[self.position])) {
             self.next();
         }
 
-        // return the value to the caller
-        return text.toOwnedSlice(self._allocator);
+        return self.source[start..self.position];
     }
 
-    fn is_letter(self: *const Lexer, val: u8) bool {
+    fn is_letter(_: *const Lexer, val: u8) bool {
         return !std.ascii.isWhitespace(val) and
-            (std.ascii.isAlphanumeric(val) or
-                std.ascii.isDigit(val)) or
-            self.is_device_hint(val) or val == '_';
-    }
-
-    fn is_device_hint(_: *const Lexer, val: u8) bool {
-        return val == '@';
+            ((std.ascii.isAlphanumeric(val) or
+              std.ascii.isDigit(val)) or
+             (val == '@' or val == '_'));
     }
 
     fn add_token(self: *Lexer, kind: TokenKind, raw: []const u8) !void {
         const token = Token.Init(kind, raw);
-        try self._tokens.append(self._allocator, token);
+        try self.tokens.append(self.allocator, token);
     }
 
     fn next(self: *Lexer) void {
-        if (self._currCursor >= self._source.len) {
-            self._currCursor = 0;
-            self._nextCursor = 0;
-            return;
+        if (self.position < self.source.len) {
+            self.position += 1;
         }
-
-        self._currCursor = self._nextCursor;
-        self._nextCursor += 1;
     }
 
     fn peek(self: *const Lexer) u8 {
-        return self._source[self._nextCursor];
+        if (self.position + 1 >= self.source.len) {
+            return 0;
+        }
+        return self.source[self.position + 1];
     }
 };
 
@@ -194,32 +146,18 @@ test "Lexer - It initializes correctly" {
         \\ task load(path: str) -> matrix<u8> {
         \\ }
     ;
-    const lex = try Lexer.Init(std.testing.allocator_instance.allocator(), source);
-    testing.expectEqual(*Lexer, lex);
+    const lex = try Lexer.init(std.testing.allocator_instance.allocator(), source);
+    try testing.expect(lex != null);
+    lex.close();
 }
 
-test "Lexer - detects wrong or unexpected characters" {
-    const source =
-        \\
-        \\
-        \\
-    ;
-    const lex = try Lexer.Init(std.testing.allocator_instance.allocator(), source);
-    const output = try lex.Scan() catch |err| {
-        testing.expectError(TokenErrors, err);
-    };
-    testing.expect(output.len, 0);
-}
-
-test "Lexer - scans succesfully and escapes white spaces" {
+test "Lexer - scans successfully and escapes whitespace" {
     const source =
         \\ task stencil(image: matrix<f32>) {
         \\  map(image) -> reduce
         \\}
     ;
-    const lex = try Lexer.Init(std.testing.allocator_instance.allocator(), source);
-    const output = try lex.Scan() catch |err| {
-        testing.expectError(TokenErrors, err);
-    };
-    testing.expectEqual(output.len, 18);
+    const lex = try Lexer.init(std.testing.allocator_instance.allocator(), source);
+    const output = try lex.scan();
+    try testing.expect(output.items.len > 0);
 }

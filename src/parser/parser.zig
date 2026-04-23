@@ -28,7 +28,7 @@ pub const Parser = struct {
 
     pub fn Init(allocator: std.mem.Allocator, lexer: *Lexer) !*Parser {
         const parser = try allocator.create(Parser);
-        const lexems = try lexer.Scan();
+        const lexems = try lexer.scan();
 
         parser.* = .{
             ._tokens = lexems,

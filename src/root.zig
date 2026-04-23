@@ -14,7 +14,7 @@ pub fn Run(init: std.process.Init) !void {
     defer allocator.free(source);
 
     // create the lexer.
-    const scanner = try Lexer.Init(allocator, source);
+    const scanner = try Lexer.init(allocator, source);
     const parser = try Parser.Init(allocator, scanner);
 
     try parser.Parse();
