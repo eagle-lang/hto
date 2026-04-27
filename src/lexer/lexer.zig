@@ -141,6 +141,19 @@ pub const Lexer = struct {
 
 const testing = std.testing;
 
+fn expectToken(token: Token, expected_kind: TokenKind, expected_literal: []const u8) !void {
+    try testing.expectEqualStrings(expected_literal, token.Literal());
+    try testing.expectEqual(std.meta.activeTag(expected_kind), std.meta.activeTag(token.Kind()));
+
+    switch (expected_kind) {
+        .Identifier => |expected| switch (token.Kind()) {
+            .Identifier => |actual| try testing.expectEqualStrings(expected, actual),
+            else => unreachable,
+        },
+        else => {},
+    }
+}
+
 test "Lexer - It initializes correctly" {
     const source =
         \\ task load(path: str) -> matrix<u8> {
@@ -160,4 +173,86 @@ test "Lexer - scans successfully and escapes whitespace" {
     const lex = try Lexer.init(std.testing.allocator_instance.allocator(), source);
     const output = try lex.scan();
     try testing.expect(output.items.len > 0);
+    lex.close();
+}
+
+test "Lexer - scans punctuation and EOF token" {
+    const source = "{ } < > : ( ) ->";
+    const lex = try Lexer.init(std.testing.allocator_instance.allocator(), source);
+    const output = try lex.scan();
+
+    try testing.expectEqual(@as(usize, 9), output.items.len);
+    try expectToken(output.items[0], .LeftBrace, "{");
+    try expectToken(output.items[1], .RightBrace, "}");
+    try expectToken(output.items[2], .LeftAngleBracket, "<");
+    try expectToken(output.items[3], .RightAngleBracket, ">");
+    try expectToken(output.items[4], .Colon, ":");
+    try expectToken(output.items[5], .LeftParenthesis, "(");
+    try expectToken(output.items[6], .RightParenthesis, ")");
+    try expectToken(output.items[7], .Arrow, "->");
+    try expectToken(output.items[8], .EOF, "0xHTO");
+
+    lex.close();
+}
+
+test "Lexer - scans keywords, type names, and device directives" {
+    const source = "task pipeline matrix array string f32 f64 u8 u32 u64 number @gpu @cpu @@cpu dependsOn";
+    const lex = try Lexer.init(std.testing.allocator_instance.allocator(), source);
+    const output = try lex.scan();
+
+    try testing.expectEqual(@as(usize, 16), output.items.len);
+    try expectToken(output.items[0], .Task, "task");
+    try expectToken(output.items[1], .Pipeline, "pipeline");
+    try expectToken(output.items[2], .Matrix, "matrix");
+    try expectToken(output.items[3], .Array, "array");
+    try expectToken(output.items[4], .String, "string");
+    try expectToken(output.items[5], .{ .F32 = 0 }, "f32");
+    try expectToken(output.items[6], .{ .F64 = 0 }, "f64");
+    try expectToken(output.items[7], .{ .U8 = 0 }, "u8");
+    try expectToken(output.items[8], .{ .U32 = 0 }, "u32");
+    try expectToken(output.items[9], .{ .U64 = 0 }, "u64");
+    try expectToken(output.items[10], .Number, "number");
+    try expectToken(output.items[11], .OnGPU, "@gpu");
+    try expectToken(output.items[12], .OnCPU, "@cpu");
+    try expectToken(output.items[13], .FallbackCPU, "@@cpu");
+    try expectToken(output.items[14], .DependsOn, "dependsOn");
+    try expectToken(output.items[15], .EOF, "0xHTO");
+
+    lex.close();
+}
+
+test "Lexer - scans identifiers with underscores, digits" {
+    const source = "stencil image_2 load_task";
+    const lex = try Lexer.init(std.testing.allocator_instance.allocator(), source);
+    const output = try lex.scan();
+
+    try testing.expectEqual(@as(usize, 5), output.items.len);
+    try expectToken(output.items[0], .{ .Identifier = "stencil" }, "stencil");
+    try expectToken(output.items[1], .{ .Identifier = "image_2" }, "image_2");
+    try expectToken(output.items[3], .{ .Identifier = "load_task" }, "load_task");
+    try expectToken(output.items[4], .EOF, "0xHTO");
+
+    lex.close();
+}
+
+test "Lexer - scans integer literals as number tokens" {
+    const source = "0 42 1024";
+    const lex = try Lexer.init(std.testing.allocator_instance.allocator(), source);
+    const output = try lex.scan();
+
+    try testing.expectEqual(@as(usize, 4), output.items.len);
+    try expectToken(output.items[0], .Number, "0");
+    try expectToken(output.items[1], .Number, "42");
+    try expectToken(output.items[2], .Number, "1024");
+    try expectToken(output.items[3], .EOF, "0xHTO");
+
+    lex.close();
+}
+
+test "Lexer - reports unexpected characters" {
+    const source = "task #bad";
+    const lex = try Lexer.init(std.testing.allocator_instance.allocator(), source);
+    try testing.expectError(TokenErrors.UnexpectedCharacter, lex.scan());
+
+    lex.close();
 }
