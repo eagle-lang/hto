@@ -26,7 +26,7 @@ pub const Parser = struct {
 
     _allocator: std.mem.Allocator,
 
-    pub fn Init(allocator: std.mem.Allocator, lexer: *Lexer) !*Parser {
+    pub fn init(allocator: std.mem.Allocator, lexer: *Lexer) !*Parser {
         const parser = try allocator.create(Parser);
         const lexems = try lexer.scan();
 
@@ -40,10 +40,7 @@ pub const Parser = struct {
 
             ._allocator = allocator,
         };
-
-        // parser.next();
-        // parser.next();
-
+        
         return parser;
     }
 
@@ -57,7 +54,7 @@ pub const Parser = struct {
     /// the tokens make a complete task expression.
     ///
     /// It returns a `ParseErrors` on error or `void` on succesfful parsing.
-    fn parse_task_expression(self: *Parser) ParseErrors!void {
+    fn _parse_task_expression(self: *Parser) ParseErrors!void {
         _ = self; // autofix
         // const taskExpr = TaskExpression{};
         // self.next();
@@ -76,7 +73,7 @@ pub const Parser = struct {
         // }
     }
 
-    fn next(self: *Parser) void {
+    fn _next(self: *Parser) void {
         // if the next token is EOF, then we are done just return
         // if (self._nextToken != null and self._nextToken.?.Kind() == .EOF) {
         //     return;

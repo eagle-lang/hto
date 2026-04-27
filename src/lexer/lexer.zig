@@ -21,7 +21,7 @@ pub const Lexer = struct {
     _allocator: std.mem.Allocator,
 
     /// span tracking for error reporting
-    _span: struct { line: u32, column: u64 },
+    _span: struct { line: u64, column: u64 },
 
     /// Init initializes the lexer with source code
     pub fn init(allocator: std.mem.Allocator, input: []u8) !*Lexer {
