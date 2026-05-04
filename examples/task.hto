@@ -1,1 +1,1 @@
-task load_image(path: str) -> matrix<f32> @gpu @@cpu {}
+task load_image(path: str) -> matrix<f32, gpu> @gpu @@cpu {}

@@ -20,7 +20,6 @@ pub fn Run(init: std.process.Init) !void {
     try parser.Parse();
 }
 
-//TODO: rework the file reading operation
 fn read_file(io: std.Io, allocator: std.mem.Allocator) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(io, "../examples/vector_addition.hto", allocator, .unlimited);
 }

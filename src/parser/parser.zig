@@ -40,7 +40,7 @@ pub const Parser = struct {
 
             ._allocator = allocator,
         };
-        
+
         return parser;
     }
 
@@ -56,21 +56,6 @@ pub const Parser = struct {
     /// It returns a `ParseErrors` on error or `void` on succesfful parsing.
     fn _parse_task_expression(self: *Parser) ParseErrors!void {
         _ = self; // autofix
-        // const taskExpr = TaskExpression{};
-        // self.next();
-
-        // self.next();
-
-        // if (self._currToken.?.Kind() != .RightParenthesis) {
-        //     log.err("unexpectedToken. expected={any} got={any}", .{ TokenKind.RightParenthesis, self._currToken.?.Kind() });
-        //     return ParseErrors.UnexpectedToken;
-        // }
-        // self.next();
-
-        // // parse task arguements
-        // while (self._nextToken.?.Kind() != .LeftParenthesis) {
-        //     self.next();
-        // }
     }
 
     fn _next(self: *Parser) void {
