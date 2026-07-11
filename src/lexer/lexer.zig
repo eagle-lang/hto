@@ -1,5 +1,4 @@
 const std = @import("std");
-const log = std.log.scoped(.lexer);
 
 const tokens = @import("../tokens/tokens.zig");
 
@@ -9,7 +8,7 @@ const TokenErrors = tokens.TokenErrors;
 
 pub const Lexer = struct {
     /// the source code being scanned
-    _source: []u8,
+    _source: []const u8,
 
     /// current position in source
     _position: u64,
@@ -21,10 +20,11 @@ pub const Lexer = struct {
     _allocator: std.mem.Allocator,
 
     /// span tracking for error reporting
-    _span: struct { line: u64, column: u64 },
+    _line: usize,
+    _column: usize,
 
     /// Init initializes the lexer with source code
-    pub fn init(allocator: std.mem.Allocator, input: []u8) !*Lexer {
+    pub fn init(allocator: std.mem.Allocator, input: []const u8) !*Lexer {
         const lexer = try allocator.create(Lexer);
         const list = try std.ArrayList(Token).initCapacity(allocator, 0);
 
@@ -33,7 +33,8 @@ pub const Lexer = struct {
             ._position = 0,
             ._tokens = list,
             ._allocator = allocator,
-            ._span = .{ .line = 0, .column = 0 },
+            ._line = 1,
+            ._column = 1,
         };
 
         return lexer;
@@ -45,8 +46,18 @@ pub const Lexer = struct {
             const current = self._source[self._position];
 
             switch (current) {
-                ' ', '\n', '\t', '\r' => {
+                ' ', '\t', '\r' => {
                     self._next();
+                    continue;
+                },
+                '\n' => {
+                    self._next_line();
+                    continue;
+                },
+                '#' => {
+                    // Comments run to the end of the line and are intentionally
+                    // omitted from the parser's token stream.
+                    while (!self._is_at_end() and self._source[self._position] != '\n') self._next();
                     continue;
                 },
                 '}' => try self._add_token(.RightBrace, "}"),
@@ -54,26 +65,29 @@ pub const Lexer = struct {
                 '<' => try self._add_token(.LeftAngleBracket, "<"),
                 '>' => try self._add_token(.RightAngleBracket, ">"),
                 ':' => try self._add_token(.Colon, ":"),
+                ',' => try self._add_token(.Comma, ","),
+                ';' => try self._add_token(.Semicolon, ";"),
                 '(' => try self._add_token(.LeftParenthesis, "("),
                 ')' => try self._add_token(.RightParenthesis, ")"),
                 '-' => {
                     if (self._peek() == '>') {
                         self._next();
-                        try self._add_token(.Arrow, "->");
+                        try self._add_token_at(.Arrow, "->", self._position - 1, self._column - 1);
+                    } else {
+                        return TokenErrors.UnexpectedCharacter;
                     }
                 },
                 '0'...'9' => {
-                    const digits = try self._scan_digits();
-                    try self._add_token(.Number, digits);
+                    const digits = self._scan_digits();
+                    try self._add_scanned_token(.Number, digits);
                 },
-                'a'...'z', '@' => {
-                    const raw = try self._scan_letters();
+                'a'...'z', 'A'...'Z', '_', '@' => {
+                    const raw = self._scan_letters();
                     const kind = TokenKind.FromStr(raw) orelse TokenKind{ .Identifier = raw };
-                    try self._add_token(kind, raw);
+                    try self._add_scanned_token(kind, raw);
                     continue;
                 },
                 else => {
-                    log.err("unexpected character: '{c}'", .{current});
                     return TokenErrors.UnexpectedCharacter;
                 },
             }
@@ -81,19 +95,20 @@ pub const Lexer = struct {
             self._next();
         }
 
-        try self._add_token(.EOF, "0xHTO");
+        try self._add_token(.EOF, "");
         return self._tokens;
     }
 
     pub fn close(self: *Lexer) void {
         self._tokens.deinit(self._allocator);
+        self._allocator.destroy(self);
     }
 
     fn _is_at_end(self: *const Lexer) bool {
         return self._position >= self._source.len;
     }
 
-    fn _scan_digits(self: *Lexer) std.mem.Allocator.Error![]u8 {
+    fn _scan_digits(self: *Lexer) []const u8 {
         const start = self._position;
 
         while (!self._is_at_end() and std.ascii.isDigit(self._source[self._position])) {
@@ -103,7 +118,7 @@ pub const Lexer = struct {
         return self._source[start..self._position];
     }
 
-    fn _scan_letters(self: *Lexer) std.mem.Allocator.Error![]u8 {
+    fn _scan_letters(self: *Lexer) []const u8 {
         const start = self._position;
 
         while (!self._is_at_end() and self._is_letter(self._source[self._position])) {
@@ -121,14 +136,34 @@ pub const Lexer = struct {
     }
 
     fn _add_token(self: *Lexer, kind: TokenKind, raw: []const u8) !void {
-        const token = Token.Init(kind, raw);
+        try self._add_token_at(kind, raw, self._position, self._column);
+    }
+
+    fn _add_scanned_token(self: *Lexer, kind: TokenKind, raw: []const u8) !void {
+        try self._add_token_at(kind, raw, self._position - raw.len, self._column - raw.len);
+    }
+
+    fn _add_token_at(self: *Lexer, kind: TokenKind, raw: []const u8, start: usize, column: usize) !void {
+        const token = Token.init(kind, raw, .{
+            .start = start,
+            .end = start + raw.len,
+            .line = self._line,
+            .column = column,
+        });
         try self._tokens.append(self._allocator, token);
     }
 
     fn _next(self: *Lexer) void {
         if (self._position < self._source.len) {
             self._position += 1;
+            self._column += 1;
         }
+    }
+
+    fn _next_line(self: *Lexer) void {
+        if (self._position < self._source.len) self._position += 1;
+        self._line += 1;
+        self._column = 1;
     }
 
     fn _peek(self: *const Lexer) u8 {
@@ -160,7 +195,6 @@ test "Lexer - It initializes correctly" {
         \\ }
     ;
     const lex = try Lexer.init(std.testing.allocator_instance.allocator(), source);
-    try testing.expect(lex != null);
     lex.close();
 }
 
@@ -190,17 +224,17 @@ test "Lexer - scans punctuation and EOF token" {
     try expectToken(output.items[5], .LeftParenthesis, "(");
     try expectToken(output.items[6], .RightParenthesis, ")");
     try expectToken(output.items[7], .Arrow, "->");
-    try expectToken(output.items[8], .EOF, "0xHTO");
+    try expectToken(output.items[8], .EOF, "");
 
     lex.close();
 }
 
 test "Lexer - scans keywords, type names, and device directives" {
-    const source = "task pipeline matrix array string f32 f64 u8 u32 u64 number @gpu @cpu @@cpu dependsOn";
+    const source = "task pipeline matrix array string f32 f64 u8 u32 u64 number @gpu @cpu @auto map reduce return";
     const lex = try Lexer.init(std.testing.allocator_instance.allocator(), source);
     const output = try lex.scan();
 
-    try testing.expectEqual(@as(usize, 16), output.items.len);
+    try testing.expectEqual(@as(usize, 18), output.items.len);
     try expectToken(output.items[0], .Task, "task");
     try expectToken(output.items[1], .Pipeline, "pipeline");
     try expectToken(output.items[2], .Matrix, "matrix");
@@ -214,9 +248,11 @@ test "Lexer - scans keywords, type names, and device directives" {
     try expectToken(output.items[10], .Number, "number");
     try expectToken(output.items[11], .OnGPU, "@gpu");
     try expectToken(output.items[12], .OnCPU, "@cpu");
-    try expectToken(output.items[13], .FallbackCPU, "@@cpu");
-    try expectToken(output.items[14], .DependsOn, "dependsOn");
-    try expectToken(output.items[15], .EOF, "0xHTO");
+    try expectToken(output.items[13], .OnAuto, "@auto");
+    try expectToken(output.items[14], .Map, "map");
+    try expectToken(output.items[15], .Reduce, "reduce");
+    try expectToken(output.items[16], .Return, "return");
+    try expectToken(output.items[17], .EOF, "");
 
     lex.close();
 }
@@ -226,11 +262,11 @@ test "Lexer - scans identifiers with underscores, digits" {
     const lex = try Lexer.init(std.testing.allocator_instance.allocator(), source);
     const output = try lex.scan();
 
-    try testing.expectEqual(@as(usize, 5), output.items.len);
+    try testing.expectEqual(@as(usize, 4), output.items.len);
     try expectToken(output.items[0], .{ .Identifier = "stencil" }, "stencil");
     try expectToken(output.items[1], .{ .Identifier = "image_2" }, "image_2");
-    try expectToken(output.items[3], .{ .Identifier = "load_task" }, "load_task");
-    try expectToken(output.items[4], .EOF, "0xHTO");
+    try expectToken(output.items[2], .{ .Identifier = "load_task" }, "load_task");
+    try expectToken(output.items[3], .EOF, "");
 
     lex.close();
 }
@@ -244,13 +280,13 @@ test "Lexer - scans integer literals as number tokens" {
     try expectToken(output.items[0], .Number, "0");
     try expectToken(output.items[1], .Number, "42");
     try expectToken(output.items[2], .Number, "1024");
-    try expectToken(output.items[3], .EOF, "0xHTO");
+    try expectToken(output.items[3], .EOF, "");
 
     lex.close();
 }
 
 test "Lexer - reports unexpected characters" {
-    const source = "task #bad";
+    const source = "task $bad";
     const lex = try Lexer.init(std.testing.allocator_instance.allocator(), source);
     try testing.expectError(TokenErrors.UnexpectedCharacter, lex.scan());
 
