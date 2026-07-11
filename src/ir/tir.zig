@@ -1,20 +1,49 @@
 const std = @import("std");
 const Ast = @import("../ast/ast.zig");
 
-/// Stable numeric identifiers keep scheduling data compact and avoid repeated
-/// string comparisons after semantic lowering.
 pub const TaskId = u32;
+pub const BufferId = u32;
+const unbound_buffer = std.math.maxInt(BufferId);
+
+pub const OperationKind = enum { map, reduce };
+
+pub const OperationIR = struct {
+    kind: OperationKind,
+    inputs: []BufferId,
+    output: BufferId,
+};
+
+pub const CostFeatures = struct {
+    element_count: ?u64 = null,
+    estimated_operations: ?u64 = null,
+    bytes_read: ?u64 = null,
+    bytes_written: ?u64 = null,
+};
 
 pub const TaskIR = struct {
     id: TaskId,
     name: []const u8,
     placement: Ast.Placement,
-    operation_count: usize,
+    inputs: []BufferId,
+    output: ?BufferId,
+    operations: []OperationIR,
+    cost: CostFeatures = .{},
+};
+
+/// A buffer is an explicit data-flow value. A null producer marks an external
+/// pipeline input; an empty consumer list marks a pipeline result.
+pub const BufferIR = struct {
+    id: BufferId,
+    name: []const u8,
+    type_expr: Ast.TypeExpression,
+    producer: ?TaskId,
+    consumers: []TaskId,
 };
 
 pub const Dependency = struct {
     predecessor: TaskId,
     successor: TaskId,
+    buffer: BufferId,
 };
 
 pub const PipelineIR = struct {
@@ -23,15 +52,19 @@ pub const PipelineIR = struct {
     dependencies: []Dependency,
 };
 
-/// Graph IR is the contract between the language frontend and schedulers.
-/// Backends must consume a later scheduled plan rather than making placement
-/// decisions themselves.
+/// Graph IR is the scheduler-facing contract. Dependency edges carry buffers,
+/// allowing a later cost model to charge for CPU/GPU device transitions.
 pub const ProgramIR = struct {
     tasks: []TaskIR,
+    buffers: []BufferIR,
     pipelines: []PipelineIR,
 
     pub fn taskById(self: ProgramIR, id: TaskId) TaskIR {
         return self.tasks[@intCast(id)];
+    }
+
+    pub fn bufferById(self: ProgramIR, id: BufferId) BufferIR {
+        return self.buffers[@intCast(id)];
     }
 };
 
@@ -40,7 +73,12 @@ pub const LowerError = error{
     DuplicatePipeline,
     UndefinedTask,
     RepeatedPipelineTask,
+    MissingProducerOutput,
+    MissingConsumerInput,
+    MultipleIncomingEdges,
+    InvalidOperation,
     TooManyTasks,
+    TooManyBuffers,
     OutOfMemory,
 };
 
@@ -51,28 +89,41 @@ pub const Builder = struct {
         return .{ .allocator = allocator };
     }
 
+    /// Semantic analysis must run before this method. The defensive errors here
+    /// protect embedders that call Graph IR lowering directly.
     pub fn lowerProgram(self: *Builder, program: Ast.Program) LowerError!ProgramIR {
         var tasks = try std.ArrayList(TaskIR).initCapacity(self.allocator, 0);
+        var buffers = try std.ArrayList(BufferIR).initCapacity(self.allocator, 0);
         var pipelines = try std.ArrayList(PipelineIR).initCapacity(self.allocator, 0);
         var task_ids = std.StringHashMap(TaskId).init(self.allocator);
         defer task_ids.deinit();
         var pipeline_names = std.StringHashMap(void).init(self.allocator);
         defer pipeline_names.deinit();
+        var task_declarations = try std.ArrayList(*const Ast.TaskDeclaration).initCapacity(self.allocator, 0);
 
-        // Register every task first. Pipelines may legally appear before their
-        // task declarations in source code.
-        for (program.declarations) |declaration| switch (declaration) {
-            .task => |task| {
+        for (program.declarations) |*declaration| switch (declaration.*) {
+            .task => |*task| {
                 if (task_ids.contains(task.name)) return LowerError.DuplicateTask;
-                if (tasks.items.len > std.math.maxInt(TaskId)) return LowerError.TooManyTasks;
+                if (tasks.items.len >= std.math.maxInt(TaskId)) return LowerError.TooManyTasks;
                 const id: TaskId = @intCast(tasks.items.len);
                 try task_ids.put(task.name, id);
+
+                const inputs = try self.allocator.alloc(BufferId, task.params.len);
+                @memset(inputs, unbound_buffer);
+                const output = if (task.output) |named_output|
+                    try self.addBuffer(&buffers, named_output.name, named_output.type_expr, id)
+                else
+                    null;
+
                 try tasks.append(self.allocator, .{
                     .id = id,
                     .name = task.name,
                     .placement = task.placement,
-                    .operation_count = task.operations.len,
+                    .inputs = inputs,
+                    .output = output,
+                    .operations = &.{},
                 });
+                try task_declarations.append(self.allocator, task);
             },
             .pipeline => {},
         };
@@ -82,20 +133,57 @@ pub const Builder = struct {
             .pipeline => |pipeline| {
                 if (pipeline_names.contains(pipeline.name)) return LowerError.DuplicatePipeline;
                 try pipeline_names.put(pipeline.name, {});
-                try pipelines.append(self.allocator, try self.lowerPipeline(pipeline, &task_ids));
+                try pipelines.append(
+                    self.allocator,
+                    try self.lowerPipeline(pipeline, &task_ids, tasks.items),
+                );
             },
         };
 
+        // Parameters that were not supplied by a predecessor are external
+        // inputs. This also supports extra inputs on the first task of a chain.
+        for (tasks.items, task_declarations.items) |*task_ir, task| {
+            for (task_ir.inputs, task.params) |*input, param| {
+                if (input.* == unbound_buffer) {
+                    input.* = try self.addBuffer(&buffers, param.name, param.type_expr, null);
+                }
+            }
+            task_ir.operations = try self.lowerOperations(task.*, task_ir.*);
+        }
+
+        try self.attachConsumers(tasks.items, buffers.items);
+
         return .{
             .tasks = try tasks.toOwnedSlice(self.allocator),
+            .buffers = try buffers.toOwnedSlice(self.allocator),
             .pipelines = try pipelines.toOwnedSlice(self.allocator),
         };
+    }
+
+    fn addBuffer(
+        self: *Builder,
+        buffers: *std.ArrayList(BufferIR),
+        name: []const u8,
+        type_expr: Ast.TypeExpression,
+        producer: ?TaskId,
+    ) LowerError!BufferId {
+        if (buffers.items.len >= std.math.maxInt(BufferId)) return LowerError.TooManyBuffers;
+        const id: BufferId = @intCast(buffers.items.len);
+        try buffers.append(self.allocator, .{
+            .id = id,
+            .name = name,
+            .type_expr = type_expr,
+            .producer = producer,
+            .consumers = &.{},
+        });
+        return id;
     }
 
     fn lowerPipeline(
         self: *Builder,
         pipeline: Ast.PipelineDeclaration,
         task_ids: *const std.StringHashMap(TaskId),
+        tasks: []TaskIR,
     ) LowerError!PipelineIR {
         var ids = try std.ArrayList(TaskId).initCapacity(self.allocator, pipeline.steps.len);
         var dependencies = try std.ArrayList(Dependency).initCapacity(
@@ -113,7 +201,16 @@ pub const Builder = struct {
         }
 
         for (ids.items[0 .. ids.items.len - 1], ids.items[1..]) |predecessor, successor| {
-            try dependencies.append(self.allocator, .{ .predecessor = predecessor, .successor = successor });
+            const buffer = tasks[@intCast(predecessor)].output orelse return LowerError.MissingProducerOutput;
+            const successor_inputs = tasks[@intCast(successor)].inputs;
+            if (successor_inputs.len == 0) return LowerError.MissingConsumerInput;
+            if (successor_inputs[0] != unbound_buffer) return LowerError.MultipleIncomingEdges;
+            successor_inputs[0] = buffer;
+            try dependencies.append(self.allocator, .{
+                .predecessor = predecessor,
+                .successor = successor,
+                .buffer = buffer,
+            });
         }
 
         return .{
@@ -122,7 +219,47 @@ pub const Builder = struct {
             .dependencies = try dependencies.toOwnedSlice(self.allocator),
         };
     }
+
+    fn lowerOperations(self: *Builder, task: Ast.TaskDeclaration, task_ir: TaskIR) LowerError![]OperationIR {
+        var operations = try std.ArrayList(OperationIR).initCapacity(self.allocator, task.operations.len);
+        for (task.operations) |operation| {
+            const data_operation, const kind: OperationKind = switch (operation) {
+                .map => |map| .{ map, .map },
+                .reduce => |reduce| .{ reduce, .reduce },
+            };
+            var inputs = try std.ArrayList(BufferId).initCapacity(self.allocator, data_operation.inputs.len);
+            for (data_operation.inputs) |input| {
+                const index = parameterIndex(task.params, input.name) orelse return LowerError.InvalidOperation;
+                try inputs.append(self.allocator, task_ir.inputs[index]);
+            }
+            try operations.append(self.allocator, .{
+                .kind = kind,
+                .inputs = try inputs.toOwnedSlice(self.allocator),
+                .output = task_ir.output orelse return LowerError.InvalidOperation,
+            });
+        }
+        return operations.toOwnedSlice(self.allocator);
+    }
+
+    fn attachConsumers(self: *Builder, tasks: []const TaskIR, buffers: []BufferIR) LowerError!void {
+        var lists = try std.ArrayList(std.ArrayList(TaskId)).initCapacity(self.allocator, buffers.len);
+        for (buffers) |_| try lists.append(self.allocator, try std.ArrayList(TaskId).initCapacity(self.allocator, 0));
+
+        for (tasks) |task| {
+            for (task.inputs) |buffer| try lists.items[@intCast(buffer)].append(self.allocator, task.id);
+        }
+        for (buffers, lists.items) |*buffer, *consumers| {
+            buffer.consumers = try consumers.toOwnedSlice(self.allocator);
+        }
+    }
 };
+
+fn parameterIndex(params: []const Ast.Parameter, name: []const u8) ?usize {
+    for (params, 0..) |param, index| {
+        if (std.mem.eql(u8, param.name, name)) return index;
+    }
+    return null;
+}
 
 const testing = std.testing;
 
@@ -134,29 +271,39 @@ fn parseForTest(allocator: std.mem.Allocator, source: []const u8) !Ast.Program {
     return parser.parse();
 }
 
-test "Graph IR preserves pipeline dependencies" {
+test "Graph IR carries buffers across dependency edges" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     const program = try parseForTest(
         allocator,
-        "task load() @cpu {} task add() @gpu {} task save() @cpu {} " ++
-            "pipeline p { load -> add -> save }",
+        "task load() -> data: array<f32> @cpu {} " ++
+            "task square(x: array<f32>) -> out: array<f32> @gpu { map(x) -> out; } " ++
+            "task save(x: array<f32>) @cpu {} pipeline p { load -> square -> save }",
     );
     var builder = Builder.init(allocator);
     const ir = try builder.lowerProgram(program);
 
     try testing.expectEqual(@as(usize, 3), ir.tasks.len);
-    try testing.expectEqual(@as(usize, 1), ir.pipelines.len);
+    try testing.expectEqual(@as(usize, 2), ir.buffers.len);
     try testing.expectEqual(@as(usize, 2), ir.pipelines[0].dependencies.len);
-    try testing.expectEqual(@as(TaskId, 1), ir.pipelines[0].dependencies[0].successor);
+    const first_edge = ir.pipelines[0].dependencies[0];
+    try testing.expectEqual(ir.tasks[0].output.?, first_edge.buffer);
+    try testing.expectEqual(first_edge.buffer, ir.tasks[1].inputs[0]);
+    try testing.expectEqual(@as(usize, 1), ir.bufferById(first_edge.buffer).consumers.len);
 }
 
-test "Graph IR rejects an undefined pipeline task" {
+test "Graph IR creates external buffers for unbound parameters" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const program = try parseForTest(allocator, "task load() {} pipeline p { load -> missing }");
+    const program = try parseForTest(
+        allocator,
+        "task add(a: array<f32>, b: array<f32>) -> out: array<f32> { map(a, b) -> out; }",
+    );
     var builder = Builder.init(allocator);
-    try testing.expectError(LowerError.UndefinedTask, builder.lowerProgram(program));
+    const ir = try builder.lowerProgram(program);
+    try testing.expectEqual(@as(usize, 3), ir.buffers.len);
+    try testing.expect(ir.bufferById(ir.tasks[0].inputs[0]).producer == null);
+    try testing.expect(ir.bufferById(ir.tasks[0].inputs[1]).producer == null);
 }

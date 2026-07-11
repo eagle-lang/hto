@@ -75,5 +75,6 @@
         "build.zig.zon",
         "src",
         "examples",
+        "docs",
     },
 }

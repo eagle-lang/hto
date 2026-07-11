@@ -21,7 +21,9 @@ pub const TaskDeclaration = struct {
     name: []const u8,
     span: Span,
     params: []Parameter,
-    return_type: ?TypeExpression,
+    /// A named output gives semantic analysis a concrete buffer to track.
+    /// Tasks without an output are terminal/sink tasks.
+    output: ?Parameter,
     placement: Placement,
     operations: []Operation,
 };
@@ -48,7 +50,7 @@ pub const Parameter = struct {
 /// Minimal task-body operations for the first executable compiler milestone.
 ///
 /// Example:
-///   map(input) -> output;
+///   map(left, right) -> output;
 ///   reduce(output) -> total;
 pub const Operation = union(enum) {
     map: DataParallelOperation,
@@ -56,7 +58,7 @@ pub const Operation = union(enum) {
 };
 
 pub const DataParallelOperation = struct {
-    input: NameRef,
+    inputs: []NameRef,
     output: NameRef,
     span: Span,
 };

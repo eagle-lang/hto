@@ -3,17 +3,17 @@
 # The scheduler will eventually compare CPU and GPU costs for @auto tasks. The
 # language describes logical GPU work; Metal is the first concrete GPU backend.
 
-task load() -> array<f32> @cpu {}
+task load() -> data: array<f32> @cpu {}
 
-task normalize(input: array<f32>) -> array<f32> @auto {
+task normalize(input: array<f32>) -> normalized: array<f32> @auto {
     map(input) -> normalized;
 }
 
-task square(input: array<f32>) -> array<f32> @auto {
+task square(input: array<f32>) -> squared: array<f32> @auto {
     map(input) -> squared;
 }
 
-task total(input: array<f32>) -> f32 @auto {
+task total(input: array<f32>) -> result: f32 @auto {
     reduce(input) -> result;
 }
 
