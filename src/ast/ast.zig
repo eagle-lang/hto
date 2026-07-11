@@ -1,63 +1,78 @@
-const std = @import("std");
-
 const constants = @import("../tokens/constants.zig");
-const tokens = @import("../tokens/tokens.zig");
+const diagnostics = @import("../diagnostics.zig");
 
-pub const AST = @This();
+pub const Device = constants.Device;
+pub const Placement = constants.Placement;
+pub const Span = diagnostics.Span;
 
-const Devices = constants.Devices;
-const Token = tokens.Token;
-const TokenKind = tokens.TokenKind;
-
-/// Expression represent a basic expression in HTO
-pub const Expression = struct {
-    _token: Token,
-    _kind: TokenKind,
-
-    // _allocator: std.mem.Allocator,
-
-    // pub fn Init(allocator: std.mem.Allocator, token: Token, kind: TokenKind) !*Expression {
-    //     const expression = try allocator.create(Expression);
-    //     expression.* = .{ ._token = token, .kind = kind };
-    // }
-
-    pub fn Literal(self: Expression) []const u8 {
-        return self._token.Raw;
-    }
-
-    pub fn Kind(self: Expression) TokenKind {
-        return self._kind;
-    }
+/// The parsed program. All slices refer to memory owned by the compiler arena.
+pub const Program = struct {
+    declarations: []Declaration,
 };
 
-/// PipelineExpression represent the pipeline ast
-pub const PipelineExpression = struct {
-    _name: Expression,
-    _dependencies: std.SinglyLinkedList(Expression),
-
-    pub fn Init() *PipelineExpression {}
+pub const Declaration = union(enum) {
+    task: TaskDeclaration,
+    pipeline: PipelineDeclaration,
 };
 
-/// TaskExpression represent the task ast
-pub const TaskExpression = struct {
-    _name: ?*Expression = null,
-    _args: ?[]*Expression = null,
-    _return: ?*Expression = null,
-    _device_hint: ?*Devices = null,
-    _fallback_device: ?*Devices = null,
-    _depends_on: ?*Expression = null,
-
-    // _allocator: std.mem.Allocator,
-
-    // pub fn Init(allocator: std.mem.Allocator) !*TaskExpression {
-    //     const task_expression = try allocator.create(TaskExpression);
-    //     return task_expression;
-    // }
-
+/// A task is a schedulable unit. Its operations are intentionally restricted so
+/// the compiler can estimate work and later lower the same task to CPU or GPU.
+pub const TaskDeclaration = struct {
+    name: []const u8,
+    span: Span,
+    params: []Parameter,
+    return_type: ?TypeExpression,
+    placement: Placement,
+    operations: []Operation,
 };
 
-const ASTNode = enum {
-    MapExpression,
-    TileExpression,
-    PipelineExpression,
+/// The first language milestone supports linear pipelines. Graph IR stores
+/// explicit edges, so branching syntax can be added without changing schedulers.
+pub const PipelineDeclaration = struct {
+    name: []const u8,
+    span: Span,
+    steps: []NameRef,
+};
+
+pub const NameRef = struct {
+    name: []const u8,
+    span: Span,
+};
+
+pub const Parameter = struct {
+    name: []const u8,
+    span: Span,
+    type_expr: TypeExpression,
+};
+
+/// Minimal task-body operations for the first executable compiler milestone.
+///
+/// Example:
+///   map(input) -> output;
+///   reduce(output) -> total;
+pub const Operation = union(enum) {
+    map: DataParallelOperation,
+    reduce: DataParallelOperation,
+};
+
+pub const DataParallelOperation = struct {
+    input: NameRef,
+    output: NameRef,
+    span: Span,
+};
+
+pub const TypeExpression = union(enum) {
+    scalar: ScalarType,
+    array: *TypeExpression,
+    matrix: *TypeExpression,
+};
+
+pub const ScalarType = enum {
+    string,
+    f32,
+    f64,
+    u8,
+    u32,
+    u64,
+    number,
 };

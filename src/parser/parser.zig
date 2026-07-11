@@ -1,75 +1,243 @@
 const std = @import("std");
 
 const Lexer = @import("../lexer/lexer.zig").Lexer;
-const TToken = @import("../tokens/tokens.zig").TToken;
+const tokens = @import("../tokens/tokens.zig");
 const Ast = @import("../ast/ast.zig");
 
-const log = std.log.scoped(.parser);
+const TokenKind = tokens.TokenKind;
+const Token = tokens.Token;
 
-const TokenKind = TToken.TokenKind;
-const Token = TToken.Token;
-
-// expressions
-const TaskExpression = Ast.TaskExpression;
-const Expression = Ast.Expression;
-const PipelineExpression = Ast.Expression;
-
-pub const ParseErrors = error{UnexpectedToken};
+pub const ParseErrors = error{
+    ExpectedDeclaration,
+    ExpectedIdentifier,
+    ExpectedOperation,
+    ExpectedType,
+    EmptyPipeline,
+    UnexpectedEOF,
+    UnexpectedToken,
+    OutOfMemory,
+};
 
 pub const Parser = struct {
-    _tokens: ?std.ArrayList(Token),
-    _currToken: ?Token,
-    _nextToken: ?Token,
-
-    _currCursor: u8,
-    _nextCursosr: u8,
-
-    _allocator: std.mem.Allocator,
+    tokens: std.ArrayList(Token),
+    current: usize,
+    allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator, lexer: *Lexer) !*Parser {
         const parser = try allocator.create(Parser);
-        const lexems = try lexer.scan();
-
         parser.* = .{
-            ._tokens = lexems,
-            ._nextToken = null,
-            ._currToken = null,
-
-            ._currCursor = 0,
-            ._nextCursosr = 1,
-
-            ._allocator = allocator,
+            .tokens = try lexer.scan(),
+            .current = 0,
+            .allocator = allocator,
         };
-
         return parser;
     }
 
-    pub fn Parse(self: *Parser) !void {
-        for (self._tokens.?.items) |token| {
-            std.debug.print("token= {any}\n", .{token.Kind()});
+    pub fn parse(self: *Parser) ParseErrors!Ast.Program {
+        var declarations = try std.ArrayList(Ast.Declaration).initCapacity(self.allocator, 0);
+
+        while (!self.isAtEnd()) {
+            if (self.match(.Task)) {
+                try declarations.append(self.allocator, .{ .task = try self.parseTask() });
+            } else if (self.match(.Pipeline)) {
+                try declarations.append(self.allocator, .{ .pipeline = try self.parsePipeline() });
+            } else {
+                return ParseErrors.ExpectedDeclaration;
+            }
         }
+
+        return .{ .declarations = try declarations.toOwnedSlice(self.allocator) };
     }
 
-    /// parse_task_expression parses a task expression and validates that
-    /// the tokens make a complete task expression.
-    ///
-    /// It returns a `ParseErrors` on error or `void` on succesfful parsing.
-    fn _parse_task_expression(self: *Parser) ParseErrors!void {
-        _ = self; // autofix
+    fn parseTask(self: *Parser) ParseErrors!Ast.TaskDeclaration {
+        const leading_placement = self.parsePlacement();
+        const name = try self.consumeIdentifier();
+        const task_span = name.span();
+
+        try self.consume(.LeftParenthesis);
+        const params = try self.parseParameters();
+        try self.consume(.RightParenthesis);
+
+        const return_type = if (self.match(.Arrow)) try self.parseType() else null;
+        const placement = self.parsePlacement() orelse leading_placement orelse Ast.Placement.automatic;
+
+        try self.consume(.LeftBrace);
+        var operations = try std.ArrayList(Ast.Operation).initCapacity(self.allocator, 0);
+        while (!self.check(.RightBrace)) {
+            if (self.isAtEnd()) return ParseErrors.UnexpectedEOF;
+            try operations.append(self.allocator, try self.parseOperation());
+            _ = self.match(.Semicolon);
+        }
+        try self.consume(.RightBrace);
+
+        return .{
+            .name = name.Literal(),
+            .span = task_span,
+            .params = params,
+            .return_type = return_type,
+            .placement = placement,
+            .operations = try operations.toOwnedSlice(self.allocator),
+        };
     }
 
-    fn _next(self: *Parser) void {
-        // if the next token is EOF, then we are done just return
-        // if (self._nextToken != null and self._nextToken.?.Kind() == .EOF) {
-        //     return;
-        // }
+    fn parseOperation(self: *Parser) ParseErrors!Ast.Operation {
+        if (self.match(.Map)) return .{ .map = try self.parseDataParallelOperation() };
+        if (self.match(.Reduce)) return .{ .reduce = try self.parseDataParallelOperation() };
+        return ParseErrors.ExpectedOperation;
+    }
 
-        // move the current token forward
-        self._currToken = self._tokens.?.items[self._currCursor];
-        self._nextToken = self._tokens.?.items[self._nextCursosr];
+    fn parseDataParallelOperation(self: *Parser) ParseErrors!Ast.DataParallelOperation {
+        const operation_span = self.previous().span();
+        try self.consume(.LeftParenthesis);
+        const input = try self.consumeIdentifier();
+        try self.consume(.RightParenthesis);
+        try self.consume(.Arrow);
+        const output = try self.consumeIdentifier();
 
-        // move the cursors forward
-        self._currCursor = self._nextCursosr;
-        self._nextCursosr += 1;
+        return .{
+            .input = .{ .name = input.Literal(), .span = input.span() },
+            .output = .{ .name = output.Literal(), .span = output.span() },
+            .span = operation_span,
+        };
+    }
+
+    fn parsePipeline(self: *Parser) ParseErrors!Ast.PipelineDeclaration {
+        const name = try self.consumeIdentifier();
+        try self.consume(.LeftBrace);
+        if (self.check(.RightBrace)) return ParseErrors.EmptyPipeline;
+
+        var steps = try std.ArrayList(Ast.NameRef).initCapacity(self.allocator, 0);
+        const first = try self.consumeIdentifier();
+        try steps.append(self.allocator, .{ .name = first.Literal(), .span = first.span() });
+
+        while (self.match(.Arrow)) {
+            const step = try self.consumeIdentifier();
+            try steps.append(self.allocator, .{ .name = step.Literal(), .span = step.span() });
+        }
+        try self.consume(.RightBrace);
+
+        return .{ .name = name.Literal(), .span = name.span(), .steps = try steps.toOwnedSlice(self.allocator) };
+    }
+
+    fn parseParameters(self: *Parser) ParseErrors![]Ast.Parameter {
+        var params = try std.ArrayList(Ast.Parameter).initCapacity(self.allocator, 0);
+        while (!self.check(.RightParenthesis)) {
+            const name = try self.consumeIdentifier();
+            try self.consume(.Colon);
+            try params.append(self.allocator, .{
+                .name = name.Literal(),
+                .span = name.span(),
+                .type_expr = try self.parseType(),
+            });
+            if (!self.match(.Comma) and !self.check(.RightParenthesis)) return ParseErrors.UnexpectedToken;
+        }
+        return params.toOwnedSlice(self.allocator);
+    }
+
+    fn parseType(self: *Parser) ParseErrors!Ast.TypeExpression {
+        const token = self.advance();
+        return switch (token.Kind()) {
+            .String => .{ .scalar = .string },
+            .F32 => .{ .scalar = .f32 },
+            .F64 => .{ .scalar = .f64 },
+            .U8 => .{ .scalar = .u8 },
+            .U32 => .{ .scalar = .u32 },
+            .U64 => .{ .scalar = .u64 },
+            .Number => .{ .scalar = .number },
+            .Array => try self.parseContainerType(.array),
+            .Matrix => try self.parseContainerType(.matrix),
+            else => ParseErrors.ExpectedType,
+        };
+    }
+
+    fn parseContainerType(self: *Parser, comptime container: enum { array, matrix }) ParseErrors!Ast.TypeExpression {
+        try self.consume(.LeftAngleBracket);
+        const child = try self.allocator.create(Ast.TypeExpression);
+        child.* = try self.parseType();
+        try self.consume(.RightAngleBracket);
+        return switch (container) {
+            .array => .{ .array = child },
+            .matrix => .{ .matrix = child },
+        };
+    }
+
+    fn parsePlacement(self: *Parser) ?Ast.Placement {
+        if (self.match(.OnCPU)) return .{ .explicit = .cpu };
+        if (self.match(.OnGPU)) return .{ .explicit = .gpu };
+        if (self.match(.OnAuto)) return .automatic;
+        return null;
+    }
+
+    fn consumeIdentifier(self: *Parser) ParseErrors!Token {
+        const token = self.advance();
+        return switch (token.Kind()) {
+            .Identifier => token,
+            else => ParseErrors.ExpectedIdentifier,
+        };
+    }
+
+    fn consume(self: *Parser, expected: TokenKind) ParseErrors!void {
+        if (!self.match(expected)) return ParseErrors.UnexpectedToken;
+    }
+
+    fn match(self: *Parser, expected: TokenKind) bool {
+        if (!self.check(expected)) return false;
+        _ = self.advance();
+        return true;
+    }
+
+    fn check(self: *const Parser, expected: TokenKind) bool {
+        if (self.isAtEnd()) return std.meta.activeTag(expected) == .EOF;
+        return std.meta.activeTag(self.peek().Kind()) == std.meta.activeTag(expected);
+    }
+
+    fn advance(self: *Parser) Token {
+        const token = self.peek();
+        if (!self.isAtEnd()) self.current += 1;
+        return token;
+    }
+
+    fn peek(self: *const Parser) Token {
+        return self.tokens.items[self.current];
+    }
+
+    fn previous(self: *const Parser) Token {
+        return self.tokens.items[self.current - 1];
+    }
+
+    fn isAtEnd(self: *const Parser) bool {
+        return self.current >= self.tokens.items.len or self.tokens.items[self.current].Kind() == .EOF;
     }
 };
+
+const testing = std.testing;
+
+test "Parser parses a schedulable task body" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const source = "task vec_add(x: array<f32>, y: array<f32>) -> array<f32> @gpu { map(x) -> output; }";
+    const lexer = try Lexer.init(allocator, source);
+    const parser = try Parser.init(allocator, lexer);
+    const program = try parser.parse();
+
+    const task = program.declarations[0].task;
+    try testing.expectEqualStrings("vec_add", task.name);
+    try testing.expectEqual(@as(usize, 2), task.params.len);
+    try testing.expectEqual(@as(usize, 1), task.operations.len);
+    try testing.expect(task.placement.explicit == .gpu);
+}
+
+test "Parser parses a linear pipeline" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const source = "pipeline vector_addition { load_a -> load_b -> vec_add -> save }";
+    const lexer = try Lexer.init(allocator, source);
+    const parser = try Parser.init(allocator, lexer);
+    const program = try parser.parse();
+
+    const pipeline = program.declarations[0].pipeline;
+    try testing.expectEqual(@as(usize, 4), pipeline.steps.len);
+    try testing.expectEqualStrings("vec_add", pipeline.steps[2].name);
+}
