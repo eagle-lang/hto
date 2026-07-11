@@ -201,7 +201,7 @@ test "Lexer - It initializes correctly" {
 test "Lexer - scans successfully and escapes whitespace" {
     const source =
         \\ task stencil(image: matrix<f32>) {
-        \\  map(image) -> reduce
+        \\  map(image) using identity -> output
         \\}
     ;
     const lex = try Lexer.init(std.testing.allocator_instance.allocator(), source);
@@ -230,11 +230,11 @@ test "Lexer - scans punctuation and EOF token" {
 }
 
 test "Lexer - scans keywords, type names, and device directives" {
-    const source = "task pipeline matrix array string f32 f64 u8 u32 u64 number @gpu @cpu @auto map reduce return";
+    const source = "task pipeline matrix array string f32 f64 u8 u32 u64 number @gpu @cpu @auto map reduce using return";
     const lex = try Lexer.init(std.testing.allocator_instance.allocator(), source);
     const output = try lex.scan();
 
-    try testing.expectEqual(@as(usize, 18), output.items.len);
+    try testing.expectEqual(@as(usize, 19), output.items.len);
     try expectToken(output.items[0], .Task, "task");
     try expectToken(output.items[1], .Pipeline, "pipeline");
     try expectToken(output.items[2], .Matrix, "matrix");
@@ -251,8 +251,9 @@ test "Lexer - scans keywords, type names, and device directives" {
     try expectToken(output.items[13], .OnAuto, "@auto");
     try expectToken(output.items[14], .Map, "map");
     try expectToken(output.items[15], .Reduce, "reduce");
-    try expectToken(output.items[16], .Return, "return");
-    try expectToken(output.items[17], .EOF, "");
+    try expectToken(output.items[16], .Using, "using");
+    try expectToken(output.items[17], .Return, "return");
+    try expectToken(output.items[18], .EOF, "");
 
     lex.close();
 }

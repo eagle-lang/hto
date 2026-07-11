@@ -6,9 +6,11 @@ pub const BufferId = u32;
 const unbound_buffer = std.math.maxInt(BufferId);
 
 pub const OperationKind = enum { map, reduce };
+pub const Opcode = enum { identity, square, add, multiply, sum };
 
 pub const OperationIR = struct {
     kind: OperationKind,
+    opcode: Opcode,
     inputs: []BufferId,
     output: BufferId,
 };
@@ -234,6 +236,7 @@ pub const Builder = struct {
             }
             try operations.append(self.allocator, .{
                 .kind = kind,
+                .opcode = parseOpcode(data_operation.operator.name) orelse return LowerError.InvalidOperation,
                 .inputs = try inputs.toOwnedSlice(self.allocator),
                 .output = task_ir.output orelse return LowerError.InvalidOperation,
             });
@@ -261,6 +264,13 @@ fn parameterIndex(params: []const Ast.Parameter, name: []const u8) ?usize {
     return null;
 }
 
+fn parseOpcode(name: []const u8) ?Opcode {
+    inline for (std.meta.tags(Opcode)) |opcode| {
+        if (std.mem.eql(u8, name, @tagName(opcode))) return opcode;
+    }
+    return null;
+}
+
 const testing = std.testing;
 
 fn parseForTest(allocator: std.mem.Allocator, source: []const u8) !Ast.Program {
@@ -278,7 +288,7 @@ test "Graph IR carries buffers across dependency edges" {
     const program = try parseForTest(
         allocator,
         "task load() -> data: array<f32> @cpu {} " ++
-            "task square(x: array<f32>) -> out: array<f32> @gpu { map(x) -> out; } " ++
+            "task square(x: array<f32>) -> out: array<f32> @gpu { map(x) using square -> out; } " ++
             "task save(x: array<f32>) @cpu {} pipeline p { load -> square -> save }",
     );
     var builder = Builder.init(allocator);
@@ -299,7 +309,7 @@ test "Graph IR creates external buffers for unbound parameters" {
     const allocator = arena.allocator();
     const program = try parseForTest(
         allocator,
-        "task add(a: array<f32>, b: array<f32>) -> out: array<f32> { map(a, b) -> out; }",
+        "task add(a: array<f32>, b: array<f32>) -> out: array<f32> { map(a, b) using add -> out; }",
     );
     var builder = Builder.init(allocator);
     const ir = try builder.lowerProgram(program);

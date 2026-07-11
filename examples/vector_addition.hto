@@ -2,7 +2,7 @@
 # pipeline accept more than one input while the pipeline syntax remains linear.
 
 task vec_add(a: array<f32>, b: array<f32>) -> output: array<f32> @gpu {
-    map(a, b) -> output;
+    map(a, b) using add -> output;
 }
 
 task save(result: array<f32>) @cpu {}
