@@ -1,8 +1,8 @@
-task load_image() -> matrix<u8> @cpu {}
-task blur(image: matrix<u8>) -> matrix<u8> @auto {
+task load_image() -> image: matrix<u8> @cpu {}
+task blur(image: matrix<u8>) -> blurred: matrix<u8> @auto {
     map(image) -> blurred;
 }
-task threshold(image: matrix<u8>) -> matrix<u8> @auto {
+task threshold(image: matrix<u8>) -> thresholded: matrix<u8> @auto {
     map(image) -> thresholded;
 }
 task save_image(image: matrix<u8>) @cpu {}
