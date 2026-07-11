@@ -97,11 +97,14 @@ pub const Parser = struct {
             try inputs.append(self.allocator, .{ .name = input.Literal(), .span = input.span() });
         }
         try self.consume(.RightParenthesis);
+        try self.consume(.Using);
+        const operator = try self.consumeIdentifier();
         try self.consume(.Arrow);
         const output = try self.consumeIdentifier();
 
         return .{
             .inputs = try inputs.toOwnedSlice(self.allocator),
+            .operator = .{ .name = operator.Literal(), .span = operator.span() },
             .output = .{ .name = output.Literal(), .span = output.span() },
             .span = operation_span,
         };
@@ -232,7 +235,7 @@ test "Parser parses a schedulable task body" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const source = "task vec_add(x: array<f32>, y: array<f32>) -> output: array<f32> @gpu { map(x, y) -> output; }";
+    const source = "task vec_add(x: array<f32>, y: array<f32>) -> output: array<f32> @gpu { map(x, y) using add -> output; }";
     const lexer = try Lexer.init(allocator, source);
     const parser = try Parser.init(allocator, lexer);
     const program = try parser.parse();

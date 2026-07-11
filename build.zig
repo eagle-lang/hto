@@ -3,11 +3,20 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const llvm_prefix = b.option(
+        []const u8,
+        "llvm-prefix",
+        "Pinned LLVM installation prefix (requires LLVM 21.x)",
+    ) orelse "/opt/homebrew/opt/llvm";
 
     const mod = b.addModule("hto", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
     });
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "llvm_prefix", llvm_prefix);
+    mod.addOptions("build_options", build_options);
+    configureLlvm(b, mod, llvm_prefix);
 
     const exe = b.addExecutable(.{
         .name = "hto",
@@ -49,4 +58,10 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
+}
+
+fn configureLlvm(b: *std.Build, module: *std.Build.Module, prefix: []const u8) void {
+    module.addIncludePath(.{ .cwd_relative = b.fmt("{s}/include", .{prefix}) });
+    module.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/lib", .{prefix}) });
+    module.linkSystemLibrary("LLVM-21", .{});
 }

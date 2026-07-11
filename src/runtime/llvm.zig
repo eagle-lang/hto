@@ -1,0 +1,228 @@
+const std = @import("std");
+const GraphIR = @import("../ir/tir.zig");
+const Cpu = @import("cpu.zig");
+
+pub const TaskTiming = struct {
+    task: []const u8,
+    nanoseconds: u64,
+};
+
+pub const Execution = struct {
+    result: Cpu.Result,
+    library_load_ns: u64,
+    kernel_total_ns: u64,
+    task_timings: []TaskTiming,
+};
+
+pub const Comparison = struct {
+    passed: bool,
+    max_absolute_error: f32,
+    max_relative_error: f32,
+};
+
+pub const Error = error{
+    ExpectedSinglePipeline,
+    LibraryOpenFailed,
+    MissingSymbol,
+    MissingInput,
+    UnknownInput,
+    DuplicateInput,
+    MissingValue,
+    UnsupportedType,
+    UnsupportedSourceTask,
+    MismatchedLengths,
+    ResultTypeMismatch,
+    OutOfMemory,
+};
+
+const Map1Fn = *const fn ([*]const f32, [*]f32, u64) callconv(.c) void;
+const Map2Fn = *const fn ([*]const f32, [*]const f32, [*]f32, u64) callconv(.c) void;
+const ReduceFn = *const fn ([*]const f32, *f32, u64) callconv(.c) void;
+
+/// Loads and executes AOT-compiled LLVM kernels while Graph IR retains control
+/// of task order and buffer ownership. Only the native function body is timed
+/// as kernel time; library loading is reported independently.
+pub fn execute(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    graph: GraphIR.ProgramIR,
+    library_path: []const u8,
+    inputs: []const Cpu.Input,
+) Error!Execution {
+    if (graph.pipelines.len != 1) return Error.ExpectedSinglePipeline;
+    const load_start = std.Io.Clock.Timestamp.now(io, .awake);
+    var library = std.DynLib.open(library_path) catch return Error.LibraryOpenFailed;
+    defer library.close();
+    const library_load_ns = elapsed(load_start, io);
+
+    const values = try allocator.alloc(?Cpu.Value, graph.buffers.len);
+    @memset(values, null);
+    const required = try requiredExternalBuffers(allocator, graph);
+    const bound = try allocator.alloc(bool, graph.buffers.len);
+    @memset(bound, false);
+    try bindInputs(graph, values, required, bound, inputs);
+
+    var timings = try std.ArrayList(TaskTiming).initCapacity(allocator, 0);
+    var kernel_total_ns: u64 = 0;
+    const pipeline = graph.pipelines[0];
+    for (pipeline.tasks) |task_id| {
+        const task = graph.taskById(task_id);
+        if (task.operations.len == 0) {
+            if (task.output != null) return Error.UnsupportedSourceTask;
+            continue;
+        }
+        const symbol = try allocator.dupeZ(u8, task.name);
+        for (task.operations) |operation| {
+            const start = std.Io.Clock.Timestamp.now(io, .awake);
+            try executeOperation(allocator, &library, symbol, operation, values);
+            const nanoseconds = elapsed(start, io);
+            kernel_total_ns += nanoseconds;
+            try timings.append(allocator, .{ .task = task.name, .nanoseconds = nanoseconds });
+        }
+    }
+
+    const last_task = graph.taskById(pipeline.tasks[pipeline.tasks.len - 1]);
+    const result_buffer = last_task.output orelse if (last_task.inputs.len != 0)
+        last_task.inputs[0]
+    else
+        return Error.MissingValue;
+    return .{
+        .result = .{
+            .name = graph.bufferById(result_buffer).name,
+            .value = values[@intCast(result_buffer)] orelse return Error.MissingValue,
+        },
+        .library_load_ns = library_load_ns,
+        .kernel_total_ns = kernel_total_ns,
+        .task_timings = try timings.toOwnedSlice(allocator),
+    };
+}
+
+fn executeOperation(
+    allocator: std.mem.Allocator,
+    library: *std.DynLib,
+    symbol: [:0]const u8,
+    operation: GraphIR.OperationIR,
+    values: []?Cpu.Value,
+) Error!void {
+    switch (operation.kind) {
+        .map => {
+            const first = try requireArray(values, operation.inputs[0]);
+            const output = try allocator.alloc(f32, first.len);
+            switch (operation.inputs.len) {
+                1 => {
+                    const function = library.lookup(Map1Fn, symbol) orelse return Error.MissingSymbol;
+                    function(first.ptr, output.ptr, first.len);
+                },
+                2 => {
+                    const second = try requireArray(values, operation.inputs[1]);
+                    if (first.len != second.len) return Error.MismatchedLengths;
+                    const function = library.lookup(Map2Fn, symbol) orelse return Error.MissingSymbol;
+                    function(first.ptr, second.ptr, output.ptr, first.len);
+                },
+                else => return Error.UnsupportedType,
+            }
+            values[@intCast(operation.output)] = .{ .f32_array = output };
+        },
+        .reduce => {
+            const input = try requireArray(values, operation.inputs[0]);
+            const output = try allocator.create(f32);
+            output.* = 0;
+            const function = library.lookup(ReduceFn, symbol) orelse return Error.MissingSymbol;
+            function(input.ptr, output, input.len);
+            values[@intCast(operation.output)] = .{ .f32_scalar = output.* };
+        },
+    }
+}
+
+fn requiredExternalBuffers(allocator: std.mem.Allocator, graph: GraphIR.ProgramIR) ![]bool {
+    const required = try allocator.alloc(bool, graph.buffers.len);
+    @memset(required, false);
+    for (graph.pipelines[0].tasks) |task_id| {
+        for (graph.taskById(task_id).inputs) |buffer_id| required[@intCast(buffer_id)] = true;
+    }
+    return required;
+}
+
+fn bindInputs(
+    graph: GraphIR.ProgramIR,
+    values: []?Cpu.Value,
+    required: []const bool,
+    bound: []bool,
+    inputs: []const Cpu.Input,
+) Error!void {
+    for (inputs) |input| {
+        var matched = false;
+        for (graph.buffers) |buffer| {
+            if (buffer.producer != null or !required[@intCast(buffer.id)] or
+                !std.mem.eql(u8, buffer.name, input.name)) continue;
+            if (bound[@intCast(buffer.id)]) return Error.DuplicateInput;
+            values[@intCast(buffer.id)] = input.value;
+            bound[@intCast(buffer.id)] = true;
+            matched = true;
+        }
+        if (!matched) return Error.UnknownInput;
+    }
+    for (graph.buffers) |buffer| {
+        if (buffer.producer == null and required[@intCast(buffer.id)] and
+            !bound[@intCast(buffer.id)]) return Error.MissingInput;
+    }
+}
+
+fn requireArray(values: []?Cpu.Value, id: GraphIR.BufferId) Error![]const f32 {
+    const value = values[@intCast(id)] orelse return Error.MissingValue;
+    return switch (value) {
+        .f32_array => |array| array,
+        .f32_scalar => Error.UnsupportedType,
+    };
+}
+
+pub fn compare(reference: Cpu.Result, compiled: Cpu.Result, absolute_tolerance: f32, relative_tolerance: f32) Error!Comparison {
+    var max_absolute_error: f32 = 0;
+    var max_relative_error: f32 = 0;
+    var passed = true;
+    switch (reference.value) {
+        .f32_array => |expected| switch (compiled.value) {
+            .f32_array => |actual| {
+                if (expected.len != actual.len) return Error.MismatchedLengths;
+                for (expected, actual) |expected_value, actual_value| {
+                    const absolute_error = @abs(expected_value - actual_value);
+                    const denominator = @max(@abs(expected_value), std.math.floatEps(f32));
+                    const relative_error = absolute_error / denominator;
+                    max_absolute_error = @max(max_absolute_error, absolute_error);
+                    max_relative_error = @max(max_relative_error, relative_error);
+                    if (absolute_error > absolute_tolerance + relative_tolerance * @abs(expected_value)) passed = false;
+                }
+            },
+            .f32_scalar => return Error.ResultTypeMismatch,
+        },
+        .f32_scalar => |expected| switch (compiled.value) {
+            .f32_scalar => |actual| {
+                max_absolute_error = @abs(expected - actual);
+                max_relative_error = max_absolute_error / @max(@abs(expected), std.math.floatEps(f32));
+                passed = max_absolute_error <= absolute_tolerance + relative_tolerance * @abs(expected);
+            },
+            .f32_array => return Error.ResultTypeMismatch,
+        },
+    }
+    return .{
+        .passed = passed,
+        .max_absolute_error = max_absolute_error,
+        .max_relative_error = max_relative_error,
+    };
+}
+
+fn elapsed(start: std.Io.Clock.Timestamp, io: std.Io) u64 {
+    return @intCast(start.untilNow(io).raw.nanoseconds);
+}
+
+const testing = std.testing;
+
+test "compiled result comparison reports exact and incorrect arrays" {
+    const expected = Cpu.Result{ .name = "out", .value = .{ .f32_array = @constCast(&[_]f32{ 1, 2, 3 }) } };
+    const exact = try compare(expected, expected, 1e-6, 1e-5);
+    try testing.expect(exact.passed);
+    const different = Cpu.Result{ .name = "out", .value = .{ .f32_array = @constCast(&[_]f32{ 1, 2, 4 }) } };
+    const failed = try compare(expected, different, 1e-6, 1e-5);
+    try testing.expect(!failed.passed);
+    try testing.expectEqual(@as(f32, 1), failed.max_absolute_error);
+}

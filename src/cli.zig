@@ -4,6 +4,15 @@ pub const Invocation = union(enum) {
     help,
     check: []const u8,
     inspect: []const u8,
+    emit_llvm: []const u8,
+    build: []const u8,
+    run: Run,
+    run_llvm: Run,
+
+    pub const Run = struct {
+        path: []const u8,
+        inputs: []const []const u8,
+    };
 };
 
 pub const ParseError = error{InvalidArguments};
@@ -15,9 +24,13 @@ pub fn parse(args: []const []const u8) ParseError!Invocation {
         if (std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h")) return .help;
         return .{ .check = args[1] };
     }
-    if (args.len == 3) {
-        if (std.mem.eql(u8, args[1], "check")) return .{ .check = args[2] };
-        if (std.mem.eql(u8, args[1], "inspect")) return .{ .inspect = args[2] };
+    if (args.len >= 3) {
+        if (args.len == 3 and std.mem.eql(u8, args[1], "check")) return .{ .check = args[2] };
+        if (args.len == 3 and std.mem.eql(u8, args[1], "inspect")) return .{ .inspect = args[2] };
+        if (args.len == 3 and std.mem.eql(u8, args[1], "emit-llvm")) return .{ .emit_llvm = args[2] };
+        if (args.len == 3 and std.mem.eql(u8, args[1], "build")) return .{ .build = args[2] };
+        if (std.mem.eql(u8, args[1], "run")) return .{ .run = .{ .path = args[2], .inputs = args[3..] } };
+        if (std.mem.eql(u8, args[1], "run-llvm")) return .{ .run_llvm = .{ .path = args[2], .inputs = args[3..] } };
     }
     return ParseError.InvalidArguments;
 }
@@ -27,6 +40,13 @@ pub fn writeUsage(writer: *std.Io.Writer) std.Io.Writer.Error!void {
         \\Usage:
         \\  hto check <source.hto>    Validate a program
         \\  hto inspect <source.hto>  Print its buffer-aware task graph
+        \\  hto emit-llvm <source.hto>
+        \\                            Emit verified, optimized LLVM IR
+        \\  hto build <source.hto>    Build LLVM IR, object, library, and manifest
+        \\  hto run <source.hto> name=1,2,...
+        \\                            Execute one pipeline on the CPU
+        \\  hto run-llvm <source.hto> name=1,2,...
+        \\                            Build and execute optimized LLVM kernels
         \\  hto <source.hto>          Shorthand for `hto check`
         \\
     );
@@ -38,5 +58,13 @@ test "CLI parses check, inspect, and shorthand commands" {
     try testing.expectEqualStrings("program.hto", inspect.inspect);
     const shorthand = try parse(&.{ "hto", "program.hto" });
     try testing.expectEqualStrings("program.hto", shorthand.check);
+    const run = try parse(&.{ "hto", "run", "program.hto", "a=1,2" });
+    try testing.expectEqualStrings("a=1,2", run.run.inputs[0]);
+    const run_llvm = try parse(&.{ "hto", "run-llvm", "program.hto", "a=1,2" });
+    try testing.expectEqualStrings("a=1,2", run_llvm.run_llvm.inputs[0]);
+    const emit_llvm = try parse(&.{ "hto", "emit-llvm", "program.hto" });
+    try testing.expectEqualStrings("program.hto", emit_llvm.emit_llvm);
+    const build = try parse(&.{ "hto", "build", "program.hto" });
+    try testing.expectEqualStrings("program.hto", build.build);
     try testing.expectError(ParseError.InvalidArguments, parse(&.{"hto"}));
 }
