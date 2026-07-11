@@ -50,8 +50,8 @@ pub const Parameter = struct {
 /// Minimal task-body operations for the first executable compiler milestone.
 ///
 /// Example:
-///   map(left, right) -> output;
-///   reduce(output) -> total;
+///   map(left, right) using add -> output;
+///   reduce(output) using sum -> total;
 pub const Operation = union(enum) {
     map: DataParallelOperation,
     reduce: DataParallelOperation,
@@ -59,6 +59,8 @@ pub const Operation = union(enum) {
 
 pub const DataParallelOperation = struct {
     inputs: []NameRef,
+    /// Names a small, portable operation such as `add`, `square`, or `sum`.
+    operator: NameRef,
     output: NameRef,
     span: Span,
 };
