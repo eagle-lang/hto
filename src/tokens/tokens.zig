@@ -62,6 +62,7 @@ pub const TokenKind = union(enum) {
     Task,
     Map,
     Reduce,
+    Using,
     Return,
 
     // pipeline
@@ -106,6 +107,7 @@ pub const TokenKind = union(enum) {
         .{ "pipeline", .Pipeline },
         .{ "map", .Map },
         .{ "reduce", .Reduce },
+        .{ "using", .Using },
         .{ "return", .Return },
 
         //
@@ -144,6 +146,7 @@ pub const TokenKind = union(enum) {
             .LeftParenthesis => "(",
             .Map => "map",
             .Reduce => "reduce",
+            .Using => "using",
             .Return => "return",
             .Identifier => "identifier",
             .Pipeline => "pipeline",

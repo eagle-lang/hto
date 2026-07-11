@@ -88,6 +88,20 @@ pub const Analyzer = struct {
         const output = try self.requireDeclaredOutput(task, operation.output);
         if (output == null) return;
 
+        const expected_arity: ?usize = if (std.mem.eql(u8, operation.operator.name, "identity") or
+            std.mem.eql(u8, operation.operator.name, "square"))
+            1
+        else if (std.mem.eql(u8, operation.operator.name, "add") or
+            std.mem.eql(u8, operation.operator.name, "multiply"))
+            2
+        else
+            null;
+        if (expected_arity == null) {
+            try self.report("unsupported map operator", operation.operator.span);
+        } else if (operation.inputs.len != expected_arity.?) {
+            try self.report("map operator received the wrong number of inputs", operation.span);
+        }
+
         if (!types.isContainer(output.?.type_expr)) {
             try self.report("map output must be an array or matrix", operation.output.span);
         }
@@ -113,6 +127,9 @@ pub const Analyzer = struct {
     ) !void {
         const output = try self.requireDeclaredOutput(task, operation.output);
         if (output == null) return;
+        if (!std.mem.eql(u8, operation.operator.name, "sum")) {
+            try self.report("unsupported reduce operator", operation.operator.span);
+        }
         if (operation.inputs.len != 1) {
             try self.report("reduce requires exactly one input", operation.span);
             return;
@@ -207,8 +224,8 @@ test "semantic analysis accepts compatible map and reduction tasks" {
     var reporter = try diagnostics.Reporter.init(allocator);
     const valid = try analyzeSource(
         allocator,
-        "task square(x: array<f32>) -> out: array<f32> { map(x) -> out; } " ++
-            "task sum(x: array<f32>) -> total: f32 { reduce(x) -> total; }",
+        "task square(x: array<f32>) -> out: array<f32> { map(x) using square -> out; } " ++
+            "task sum(x: array<f32>) -> total: f32 { reduce(x) using sum -> total; }",
         &reporter,
     );
     try testing.expect(valid);
@@ -221,7 +238,7 @@ test "semantic analysis reports undefined operation inputs" {
     var reporter = try diagnostics.Reporter.init(allocator);
     const valid = try analyzeSource(
         allocator,
-        "task square(x: array<f32>) -> out: array<f32> { map(missing) -> out; }",
+        "task square(x: array<f32>) -> out: array<f32> { map(missing) using square -> out; }",
         &reporter,
     );
     try testing.expect(!valid);
@@ -250,9 +267,27 @@ test "semantic analysis rejects duplicate parameters and output writers" {
     const valid = try analyzeSource(
         allocator,
         "task bad(x: array<f32>, x: array<f32>) -> out: array<f32> { " ++
-            "map(x) -> out; map(x) -> out; }",
+            "map(x) using identity -> out; map(x) using square -> out; }",
         &reporter,
     );
     try testing.expect(!valid);
     try testing.expectEqual(@as(usize, 2), reporter.diagnostics.items.len);
+}
+
+test "semantic analysis rejects unknown operators and invalid arity" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var reporter = try diagnostics.Reporter.init(allocator);
+    const valid = try analyzeSource(
+        allocator,
+        "task bad(a: array<f32>, b: array<f32>) -> out: array<f32> { " ++
+            "map(a, b) using square -> out; }",
+        &reporter,
+    );
+    try testing.expect(!valid);
+    try testing.expectEqualStrings(
+        "map operator received the wrong number of inputs",
+        reporter.diagnostics.items[0].message,
+    );
 }
