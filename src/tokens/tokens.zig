@@ -1,13 +1,15 @@
 const std = @import("std");
+const diagnostics = @import("../diagnostics.zig");
 
 pub const TToken = @This();
 
 pub const Token = struct {
     _kind: TokenKind,
     _raw: []const u8,
+    _span: diagnostics.Span,
 
-    pub fn Init(kind: TokenKind, raw: []const u8) Token {
-        return .{ ._kind = kind, ._raw = raw };
+    pub fn init(kind: TokenKind, raw: []const u8, source_span: diagnostics.Span) Token {
+        return .{ ._kind = kind, ._raw = raw, ._span = source_span };
     }
 
     pub fn Kind(self: Token) TokenKind {
@@ -16,6 +18,10 @@ pub const Token = struct {
 
     pub fn Literal(self: Token) []const u8 {
         return self._raw;
+    }
+
+    pub fn span(self: Token) diagnostics.Span {
+        return self._span;
     }
 };
 
@@ -46,14 +52,17 @@ pub const TokenKind = union(enum) {
 
     Arrow,
     Colon,
+    Comma,
+    Semicolon,
 
     OnGPU,
     OnCPU,
-
-    FallbackCPU,
+    OnAuto,
 
     Task,
-    DependsOn,
+    Map,
+    Reduce,
+    Return,
 
     // pipeline
     Pipeline,
@@ -86,20 +95,24 @@ pub const TokenKind = union(enum) {
         .{ "<", .LeftAngleBracket },
         .{ "->", .Arrow },
         .{ ":", .Colon },
+        .{ ",", .Comma },
+        .{ ";", .Semicolon },
 
         // Keywords
         .{ "@gpu", .OnGPU },
         .{ "@cpu", .OnCPU },
-        .{ "@@cpu", .FallbackCPU },
+        .{ "@auto", .OnAuto },
         .{ "task", .Task },
-        .{ "dependsOn", .DependsOn },
         .{ "pipeline", .Pipeline },
+        .{ "map", .Map },
+        .{ "reduce", .Reduce },
+        .{ "return", .Return },
 
         //
         .{ "identifier", TokenKind{ .Identifier = "" } },
     });
 
-    pub fn FromStr(word: []u8) ?TokenKind {
+    pub fn FromStr(word: []const u8) ?TokenKind {
         return _keywords.get(word);
     }
 
@@ -107,10 +120,12 @@ pub const TokenKind = union(enum) {
         return switch (self) {
             .Arrow => "->",
             .Colon => ":",
+            .Comma => ",",
+            .Semicolon => ";",
             .Comment => "#",
             .OnCPU => "@cpu",
             .OnGPU => "@gpu",
-            .DependsOn => "depends_on",
+            .OnAuto => "@auto",
             .Number => "number", //TODO: remove later
             .F32 => "f32",
             .F64 => "f64",
@@ -127,7 +142,9 @@ pub const TokenKind = union(enum) {
             .LeftAngleBracket => "<",
             .RightParenthesis => ")",
             .LeftParenthesis => "(",
-            .FallbackCPU => "@@cpu",
+            .Map => "map",
+            .Reduce => "reduce",
+            .Return => "return",
             .Identifier => "identifier",
             .Pipeline => "pipeline",
             .EOF => "eof",

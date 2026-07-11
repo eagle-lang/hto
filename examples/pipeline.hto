@@ -1,6 +1,12 @@
+task load_image() -> matrix<u8> @cpu {}
+task blur(image: matrix<u8>) -> matrix<u8> @auto {
+    map(image) -> blurred;
+}
+task threshold(image: matrix<u8>) -> matrix<u8> @auto {
+    map(image) -> thresholded;
+}
+task save_image(image: matrix<u8>) @cpu {}
+
 pipeline image_processing {
-  load_image
-      -> blur
-      -> threshold
-      -> save_image
+    load_image -> blur -> threshold -> save_image
 }

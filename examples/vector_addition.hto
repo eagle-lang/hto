@@ -1,26 +1,18 @@
-task load_a() @cpu {
+# Vector addition demonstrates the first stable Thea grammar.
+# Empty CPU tasks are valid; a GPU task contains a restricted operation body.
 
+task load_a() -> array<f32> @cpu {}
+
+task load_b() -> array<f32> @cpu {}
+
+task vec_add(a: array<f32>, b: array<f32>) -> array<f32> @gpu {
+    map(a) -> output;
 }
 
+task save(result: array<f32>) @cpu {}
 
-
-task load_b() @cpu {
-
-}
-
-task @gpu vec_add(x: array<f32> y: array<f32>) 
-  -> array<f3>
-{
-  return map(x y) -> (x y) -> x  y
-}
-
-task save() @cpu {
-
-}
-
+# A pipeline is currently linear. The compiler lowers each arrow to an
+# explicit dependency edge in Graph IR.
 pipeline vector_addition {
-  load_a
-    -> load_b
-    -> vec_add
-    -> save
+    load_a -> load_b -> vec_add -> save
 }
