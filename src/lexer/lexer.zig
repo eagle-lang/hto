@@ -191,7 +191,7 @@ fn expectToken(token: Token, expected_kind: TokenKind, expected_literal: []const
 
 test "Lexer - It initializes correctly" {
     const source =
-        \\ task load(path: str) -> matrix<u8> {
+        \\ task load(path: string) -> image: matrix<u8> {
         \\ }
     ;
     const lex = try Lexer.init(std.testing.allocator_instance.allocator(), source);

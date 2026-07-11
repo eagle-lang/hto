@@ -58,7 +58,7 @@ pub const Parser = struct {
         const params = try self.parseParameters();
         try self.consume(.RightParenthesis);
 
-        const return_type = if (self.match(.Arrow)) try self.parseType() else null;
+        const output = if (self.match(.Arrow)) try self.parseNamedValue() else null;
         const placement = self.parsePlacement() orelse leading_placement orelse Ast.Placement.automatic;
 
         try self.consume(.LeftBrace);
@@ -74,7 +74,7 @@ pub const Parser = struct {
             .name = name.Literal(),
             .span = task_span,
             .params = params,
-            .return_type = return_type,
+            .output = output,
             .placement = placement,
             .operations = try operations.toOwnedSlice(self.allocator),
         };
@@ -89,13 +89,19 @@ pub const Parser = struct {
     fn parseDataParallelOperation(self: *Parser) ParseErrors!Ast.DataParallelOperation {
         const operation_span = self.previous().span();
         try self.consume(.LeftParenthesis);
-        const input = try self.consumeIdentifier();
+        var inputs = try std.ArrayList(Ast.NameRef).initCapacity(self.allocator, 1);
+        const first = try self.consumeIdentifier();
+        try inputs.append(self.allocator, .{ .name = first.Literal(), .span = first.span() });
+        while (self.match(.Comma)) {
+            const input = try self.consumeIdentifier();
+            try inputs.append(self.allocator, .{ .name = input.Literal(), .span = input.span() });
+        }
         try self.consume(.RightParenthesis);
         try self.consume(.Arrow);
         const output = try self.consumeIdentifier();
 
         return .{
-            .input = .{ .name = input.Literal(), .span = input.span() },
+            .inputs = try inputs.toOwnedSlice(self.allocator),
             .output = .{ .name = output.Literal(), .span = output.span() },
             .span = operation_span,
         };
@@ -132,6 +138,16 @@ pub const Parser = struct {
             if (!self.match(.Comma) and !self.check(.RightParenthesis)) return ParseErrors.UnexpectedToken;
         }
         return params.toOwnedSlice(self.allocator);
+    }
+
+    fn parseNamedValue(self: *Parser) ParseErrors!Ast.Parameter {
+        const name = try self.consumeIdentifier();
+        try self.consume(.Colon);
+        return .{
+            .name = name.Literal(),
+            .span = name.span(),
+            .type_expr = try self.parseType(),
+        };
     }
 
     fn parseType(self: *Parser) ParseErrors!Ast.TypeExpression {
@@ -216,7 +232,7 @@ test "Parser parses a schedulable task body" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const source = "task vec_add(x: array<f32>, y: array<f32>) -> array<f32> @gpu { map(x) -> output; }";
+    const source = "task vec_add(x: array<f32>, y: array<f32>) -> output: array<f32> @gpu { map(x, y) -> output; }";
     const lexer = try Lexer.init(allocator, source);
     const parser = try Parser.init(allocator, lexer);
     const program = try parser.parse();
@@ -225,6 +241,8 @@ test "Parser parses a schedulable task body" {
     try testing.expectEqualStrings("vec_add", task.name);
     try testing.expectEqual(@as(usize, 2), task.params.len);
     try testing.expectEqual(@as(usize, 1), task.operations.len);
+    try testing.expectEqualStrings("output", task.output.?.name);
+    try testing.expectEqual(@as(usize, 2), task.operations[0].map.inputs.len);
     try testing.expect(task.placement.explicit == .gpu);
 }
 
