@@ -10,6 +10,7 @@ pub const Options = struct {
     bootstrap_iterations: usize = 2000,
     seed: u64 = 0x48544f5f42454e43,
     generated_input_size: ?usize = null,
+    calibration_path: ?[]const u8 = null,
 };
 
 pub const ParsedArguments = struct {
@@ -59,6 +60,9 @@ pub fn parseArguments(allocator: std.mem.Allocator, arguments: []const []const u
             options.seed = try parseUnsigned(u64, value);
         } else if (parseOptionValue(argument, "--size=")) |value| {
             options.generated_input_size = try parseUnsigned(usize, value);
+        } else if (parseOptionValue(argument, "--calibration=")) |value| {
+            if (value.len == 0) return error.InvalidBenchmarkOptions;
+            options.calibration_path = value;
         } else if (std.mem.startsWith(u8, argument, "--")) {
             return error.UnknownBenchmarkOption;
         } else {
