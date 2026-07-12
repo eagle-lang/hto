@@ -17,6 +17,7 @@ pub fn build(b: *std.Build) void {
     build_options.addOption([]const u8, "llvm_prefix", llvm_prefix);
     mod.addOptions("build_options", build_options);
     configureLlvm(b, mod, llvm_prefix);
+    if (target.result.os.tag == .macos) configureMetal(b, mod);
 
     const exe = b.addExecutable(.{
         .name = "hto",
@@ -64,4 +65,13 @@ fn configureLlvm(b: *std.Build, module: *std.Build.Module, prefix: []const u8) v
     module.addIncludePath(.{ .cwd_relative = b.fmt("{s}/include", .{prefix}) });
     module.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/lib", .{prefix}) });
     module.linkSystemLibrary("LLVM-21", .{});
+}
+
+fn configureMetal(b: *std.Build, module: *std.Build.Module) void {
+    module.addCSourceFile(.{
+        .file = b.path("src/runtime/metal_bridge.m"),
+        .flags = &.{"-fobjc-arc"},
+    });
+    module.linkFramework("Foundation", .{});
+    module.linkFramework("Metal", .{});
 }
