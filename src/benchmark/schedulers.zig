@@ -7,6 +7,7 @@ const Scheduled = @import("../runtime/scheduled.zig");
 const Scheduler = @import("../scheduler/scheduler.zig");
 const Benchmark = @import("runner.zig");
 const Statistics = @import("statistics.zig");
+const Calibration = @import("../calibration/runner.zig");
 
 const log = std.log.scoped(.scheduler_benchmark);
 
@@ -88,7 +89,13 @@ pub fn run(
 
     const input_size = inputElementCount(inputs);
     const cost_model: Scheduler.CostModel = .{};
-    const costs = try Scheduler.estimateCosts(allocator, graph, input_size, cost_model);
+    var calibration_sha256: ?[64]u8 = null;
+    const costs = if (options.calibration_path) |calibration_path| calibrated: {
+        const loaded = try Calibration.loadModels(allocator, io, calibration_path);
+        if (!std.mem.eql(u8, loaded.source_path, source_path)) return error.CalibrationSourceMismatch;
+        calibration_sha256 = loaded.sha256;
+        break :calibrated try Calibration.calibratedTaskCosts(allocator, graph, input_size, loaded.models);
+    } else try Scheduler.estimateCosts(allocator, graph, input_size, cost_model);
     const plans = try buildPlans(allocator, graph, costs);
     var samples: [policies.len][]u64 = undefined;
     for (&samples) |*sample| sample.* = try allocator.alloc(u64, options.repetitions);
@@ -185,6 +192,7 @@ pub fn run(
         summaries,
         effects,
         plans,
+        if (calibration_sha256) |*hash| hash[0..] else null,
     );
     return .{
         .csv_path = csv_path,
@@ -355,6 +363,7 @@ fn writeJson(
     summaries: []const NamedSummary,
     effects: []const NamedEffect,
     plans: []const NamedPlan,
+    calibration_sha256: ?[]const u8,
 ) !void {
     const value = .{
         .schema_version = 1,
@@ -362,6 +371,9 @@ fn writeJson(
         .source_path = source_path,
         .options = options,
         .cost_model = cost_model,
+        .cost_source = if (options.calibration_path == null) "analytical defaults" else "hardware calibration",
+        .calibration_path = options.calibration_path,
+        .calibration_sha256 = calibration_sha256,
         .compilation_ns = compilation_ns,
         .library_load_ns = library_load_ns,
         .shader_compilation_ns = shader_compilation_ns,
