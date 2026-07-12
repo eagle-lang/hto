@@ -12,6 +12,12 @@ const llvm = @cImport({
 
 const log = std.log.scoped(.llvm_backend);
 
+// LLVM's target registry is process-global, and its initialization routines are
+// not safe to race. Zig's test runner may execute independent tests concurrently,
+// so initialize the native backend exactly once before creating target machines.
+var target_init_mutex: std.atomic.Mutex = .unlocked;
+var target_initialized = false;
+
 pub const Error = error{
     TargetInitializationFailed,
     TargetLookupFailed,
@@ -50,8 +56,7 @@ pub const Backend = struct {
             log.err("LLVM 21.x is required; loaded LLVM {d}.{d}.{d}", .{ major, minor, patch });
             return Error.VersionMismatch;
         }
-        if (llvm.LLVMInitializeNativeTarget() != 0 or llvm.LLVMInitializeNativeAsmPrinter() != 0)
-            return Error.TargetInitializationFailed;
+        try ensureNativeTargetInitialized();
 
         const context = llvm.LLVMContextCreate() orelse return Error.OutOfMemory;
         errdefer llvm.LLVMContextDispose(context);
@@ -361,6 +366,16 @@ pub const Backend = struct {
         if (message != null) llvm.LLVMDisposeMessage(message);
     }
 };
+
+fn ensureNativeTargetInitialized() Error!void {
+    while (!target_init_mutex.tryLock()) std.atomic.spinLoopHint();
+    defer target_init_mutex.unlock();
+
+    if (target_initialized) return;
+    if (llvm.LLVMInitializeNativeTarget() != 0 or llvm.LLVMInitializeNativeAsmPrinter() != 0)
+        return Error.TargetInitializationFailed;
+    target_initialized = true;
+}
 
 fn logMessage(prefix: []const u8, message: [*c]u8) void {
     if (message == null) {
