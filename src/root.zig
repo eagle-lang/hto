@@ -11,6 +11,10 @@ const KernelIR = @import("./ir/kernel.zig");
 const LlvmBackend = @import("./backend/llvm.zig").Backend;
 const ArtifactBuilder = @import("./artifact/builder.zig");
 const LlvmRuntime = @import("./runtime/llvm.zig");
+const Benchmark = @import("./benchmark/runner.zig");
+const SchedulerBenchmark = @import("./benchmark/schedulers.zig");
+const MetalCodegen = @import("./codegen/metal.zig");
+const MetalRuntime = @import("./runtime/metal.zig");
 
 const log = std.log.scoped(.root);
 
@@ -30,6 +34,13 @@ pub const kernel_ir = @import("./ir/kernel.zig");
 pub const llvm_backend = @import("./backend/llvm.zig");
 pub const artifact_builder = @import("./artifact/builder.zig");
 pub const llvm_runtime = @import("./runtime/llvm.zig");
+pub const benchmark = @import("./benchmark/runner.zig");
+pub const benchmark_statistics = @import("./benchmark/statistics.zig");
+pub const scheduler_benchmark = @import("./benchmark/schedulers.zig");
+pub const scheduler = @import("./scheduler/scheduler.zig");
+pub const metal_codegen = @import("./codegen/metal.zig");
+pub const metal_runtime = @import("./runtime/metal.zig");
+pub const scheduled_runtime = @import("./runtime/scheduled.zig");
 
 pub fn Run(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
@@ -52,9 +63,13 @@ pub fn Run(init: std.process.Init) !void {
         .check => |value| value,
         .inspect => |value| value,
         .emit_llvm => |value| value,
+        .emit_metal => |value| value,
         .build => |value| value,
         .run => |value| value.path,
         .run_llvm => |value| value.path,
+        .run_metal => |value| value.path,
+        .benchmark => |value| value.path,
+        .benchmark_schedulers => |value| value.path,
         .help => unreachable,
     };
     const source = try readFile(init.io, allocator, path);
@@ -87,6 +102,10 @@ pub fn Run(init: std.process.Init) !void {
             try backend.optimize();
             const llvm_ir = try backend.toString(allocator);
             try stdout.interface.writeAll(llvm_ir);
+        },
+        .emit_metal => {
+            const kernels = try KernelIR.lower(allocator, graph);
+            try MetalCodegen.render(kernels, &stdout.interface);
         },
         .build => {
             const kernels = try KernelIR.lower(allocator, graph);
@@ -155,6 +174,142 @@ pub fn Run(init: std.process.Init) !void {
                 return error.CorrectnessValidationFailed;
             }
         },
+        .run_metal => |run| {
+            const inputs = try allocator.alloc(Cpu.Input, run.inputs.len);
+            for (run.inputs, inputs) |assignment, *input| input.* = try Cpu.parseInput(allocator, assignment);
+
+            var reference_interpreter = Cpu.Interpreter.init(allocator);
+            const reference = try reference_interpreter.execute(graph, inputs);
+            const kernels = try KernelIR.lower(allocator, graph);
+            var metal_source: std.Io.Writer.Allocating = .init(allocator);
+            try MetalCodegen.render(kernels, &metal_source.writer);
+            var session = try MetalRuntime.Session.init(allocator, init.io, metal_source.written());
+            defer session.deinit();
+            const execution = try session.run(allocator, graph, inputs);
+            const comparison = try LlvmRuntime.compare(reference, execution.result, 1e-6, 1e-5);
+
+            try Cpu.writeResult(execution.result, &stdout.interface);
+            try stdout.interface.print(
+                \\Correctness: {s}
+                \\  max absolute error: {d}
+                \\  max relative error: {d}
+                \\Timings (nanoseconds)
+                \\  shader compilation: {d}
+                \\  GPU total:          {d}
+                \\
+            , .{
+                if (comparison.passed) "PASS" else "FAIL",
+                comparison.max_absolute_error,
+                comparison.max_relative_error,
+                execution.shader_compilation_ns,
+                execution.gpu_total_ns,
+            });
+            for (execution.task_timings) |timing| {
+                try stdout.interface.print("  task {s}: host={d}, gpu={d}\n", .{
+                    timing.task,
+                    timing.host_ns,
+                    timing.gpu_ns,
+                });
+            }
+            if (!comparison.passed) {
+                try stdout.flush();
+                return error.CorrectnessValidationFailed;
+            }
+        },
+        .benchmark => |benchmark_invocation| {
+            const parsed = try Benchmark.parseArguments(allocator, benchmark_invocation.arguments);
+            const inputs = try Benchmark.prepareInputs(allocator, graph, parsed);
+            const kernels = try KernelIR.lower(allocator, graph);
+            const compilation_start = std.Io.Clock.Timestamp.now(init.io, .awake);
+            const artifacts = try ArtifactBuilder.build(allocator, init.io, path, source, kernels);
+            const compilation_ns: u64 = @intCast(compilation_start.untilNow(init.io).raw.nanoseconds);
+            const result = try Benchmark.run(
+                allocator,
+                init.io,
+                path,
+                graph,
+                artifacts.library,
+                compilation_ns,
+                inputs,
+                parsed.options,
+            );
+            try stdout.interface.print(
+                \\Benchmark complete
+                \\  CSV:  {s}
+                \\  JSON: {s}
+                \\LLVM O3 end-to-end time
+                \\  mean:   {d:.2} ns
+                \\  median: {d:.2} ns
+                \\  95% CI: [{d:.2}, {d:.2}] ns
+                \\Effect versus Zig reference
+                \\  speedup: {d:.4}x
+                \\  95% CI:  [{d:.4}x, {d:.4}x]
+                \\  paired Cohen's dz: {any}
+                \\
+            , .{
+                result.csv_path,
+                result.json_path,
+                result.llvm_summary.mean_ns,
+                result.llvm_summary.median_ns,
+                result.llvm_summary.mean_ci_low_ns,
+                result.llvm_summary.mean_ci_high_ns,
+                result.effect.speedup_ratio,
+                result.effect.speedup_ci_low,
+                result.effect.speedup_ci_high,
+                result.effect.paired_cohens_dz,
+            });
+        },
+        .benchmark_schedulers => |benchmark_invocation| {
+            const parsed = try Benchmark.parseArguments(allocator, benchmark_invocation.arguments);
+            const inputs = try Benchmark.prepareInputs(allocator, graph, parsed);
+            const kernels = try KernelIR.lower(allocator, graph);
+            var metal_source: std.Io.Writer.Allocating = .init(allocator);
+            try MetalCodegen.render(kernels, &metal_source.writer);
+            const compilation_start = std.Io.Clock.Timestamp.now(init.io, .awake);
+            const artifacts = try ArtifactBuilder.build(allocator, init.io, path, source, kernels);
+            const compilation_ns: u64 = @intCast(compilation_start.untilNow(init.io).raw.nanoseconds);
+            const result = try SchedulerBenchmark.run(
+                allocator,
+                init.io,
+                path,
+                graph,
+                artifacts.library,
+                metal_source.written(),
+                compilation_ns,
+                inputs,
+                parsed.options,
+            );
+            try stdout.interface.print(
+                \\Scheduler benchmark complete
+                \\  CSV:  {s}
+                \\  JSON: {s}
+                \\
+            , .{ result.csv_path, result.json_path });
+            for (result.summaries) |summary| {
+                try stdout.interface.print(
+                    "  {s}: mean={d:.2} ns, 95% CI=[{d:.2}, {d:.2}] ns\n",
+                    .{
+                        summary.configuration,
+                        summary.statistics.mean_ns,
+                        summary.statistics.mean_ci_low_ns,
+                        summary.statistics.mean_ci_high_ns,
+                    },
+                );
+            }
+            try stdout.interface.writeAll("Effects versus CPU-only\n");
+            for (result.effects) |effect| {
+                try stdout.interface.print(
+                    "  {s}: speedup={d:.4}x, 95% CI=[{d:.4}x, {d:.4}x], Cohen's dz={any}\n",
+                    .{
+                        effect.treatment,
+                        effect.statistics.speedup_ratio,
+                        effect.statistics.speedup_ci_low,
+                        effect.statistics.speedup_ci_high,
+                        effect.statistics.paired_cohens_dz,
+                    },
+                );
+            }
+        },
         .help => unreachable,
     }
     try stdout.flush();
@@ -179,4 +334,11 @@ test {
     _ = llvm_backend;
     _ = artifact_builder;
     _ = llvm_runtime;
+    _ = benchmark;
+    _ = benchmark_statistics;
+    _ = scheduler_benchmark;
+    _ = scheduler;
+    _ = metal_codegen;
+    _ = metal_runtime;
+    _ = scheduled_runtime;
 }

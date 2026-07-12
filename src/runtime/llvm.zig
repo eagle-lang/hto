@@ -39,6 +39,96 @@ const Map1Fn = *const fn ([*]const f32, [*]f32, u64) callconv(.c) void;
 const Map2Fn = *const fn ([*]const f32, [*]const f32, [*]f32, u64) callconv(.c) void;
 const ReduceFn = *const fn ([*]const f32, *f32, u64) callconv(.c) void;
 
+/// A reusable loaded library. Benchmarks keep one session alive across warm-up
+/// and measured trials so dynamic loading never contaminates kernel samples.
+pub const Session = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    library: std.DynLib,
+    library_load_ns: u64,
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, library_path: []const u8) Error!Session {
+        const load_start = std.Io.Clock.Timestamp.now(io, .awake);
+        const library = std.DynLib.open(library_path) catch return Error.LibraryOpenFailed;
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .library = library,
+            .library_load_ns = elapsed(load_start, io),
+        };
+    }
+
+    pub fn deinit(self: *Session) void {
+        self.library.close();
+        self.* = undefined;
+    }
+
+    pub fn run(
+        self: *Session,
+        allocator: std.mem.Allocator,
+        graph: GraphIR.ProgramIR,
+        inputs: []const Cpu.Input,
+    ) Error!Execution {
+        if (graph.pipelines.len != 1) return Error.ExpectedSinglePipeline;
+        const values = try allocator.alloc(?Cpu.Value, graph.buffers.len);
+        @memset(values, null);
+        const required = try requiredExternalBuffers(allocator, graph);
+        const bound = try allocator.alloc(bool, graph.buffers.len);
+        @memset(bound, false);
+        try bindInputs(graph, values, required, bound, inputs);
+
+        var timings = try std.ArrayList(TaskTiming).initCapacity(allocator, 0);
+        var kernel_total_ns: u64 = 0;
+        const pipeline = graph.pipelines[0];
+        for (pipeline.tasks) |task_id| {
+            const task = graph.taskById(task_id);
+            if (task.operations.len == 0) {
+                if (task.output != null) return Error.UnsupportedSourceTask;
+                continue;
+            }
+            const symbol = try allocator.dupeZ(u8, task.name);
+            for (task.operations) |operation| {
+                const start = std.Io.Clock.Timestamp.now(self.io, .awake);
+                try executeOperation(allocator, &self.library, symbol, operation, values);
+                const nanoseconds = elapsed(start, self.io);
+                kernel_total_ns += nanoseconds;
+                try timings.append(allocator, .{ .task = task.name, .nanoseconds = nanoseconds });
+            }
+        }
+
+        const last_task = graph.taskById(pipeline.tasks[pipeline.tasks.len - 1]);
+        const result_buffer = last_task.output orelse if (last_task.inputs.len != 0)
+            last_task.inputs[0]
+        else
+            return Error.MissingValue;
+        return .{
+            .result = .{
+                .name = graph.bufferById(result_buffer).name,
+                .value = values[@intCast(result_buffer)] orelse return Error.MissingValue,
+            },
+            .library_load_ns = self.library_load_ns,
+            .kernel_total_ns = kernel_total_ns,
+            .task_timings = try timings.toOwnedSlice(allocator),
+        };
+    }
+
+    /// Executes one scheduled task operation through the already-loaded LLVM
+    /// module. Hybrid schedulers use this entry point so task placement can be
+    /// changed without rebuilding or reloading the CPU artifact.
+    pub fn runOperation(
+        self: *Session,
+        allocator: std.mem.Allocator,
+        task_name: []const u8,
+        operation: GraphIR.OperationIR,
+        values: []?Cpu.Value,
+    ) Error!u64 {
+        const symbol = try allocator.dupeZ(u8, task_name);
+        const start = std.Io.Clock.Timestamp.now(self.io, .awake);
+        try executeOperation(allocator, &self.library, symbol, operation, values);
+        return elapsed(start, self.io);
+    }
+};
+
 /// Loads and executes AOT-compiled LLVM kernels while Graph IR retains control
 /// of task order and buffer ownership. Only the native function body is timed
 /// as kernel time; library loading is reported independently.
@@ -49,52 +139,9 @@ pub fn execute(
     library_path: []const u8,
     inputs: []const Cpu.Input,
 ) Error!Execution {
-    if (graph.pipelines.len != 1) return Error.ExpectedSinglePipeline;
-    const load_start = std.Io.Clock.Timestamp.now(io, .awake);
-    var library = std.DynLib.open(library_path) catch return Error.LibraryOpenFailed;
-    defer library.close();
-    const library_load_ns = elapsed(load_start, io);
-
-    const values = try allocator.alloc(?Cpu.Value, graph.buffers.len);
-    @memset(values, null);
-    const required = try requiredExternalBuffers(allocator, graph);
-    const bound = try allocator.alloc(bool, graph.buffers.len);
-    @memset(bound, false);
-    try bindInputs(graph, values, required, bound, inputs);
-
-    var timings = try std.ArrayList(TaskTiming).initCapacity(allocator, 0);
-    var kernel_total_ns: u64 = 0;
-    const pipeline = graph.pipelines[0];
-    for (pipeline.tasks) |task_id| {
-        const task = graph.taskById(task_id);
-        if (task.operations.len == 0) {
-            if (task.output != null) return Error.UnsupportedSourceTask;
-            continue;
-        }
-        const symbol = try allocator.dupeZ(u8, task.name);
-        for (task.operations) |operation| {
-            const start = std.Io.Clock.Timestamp.now(io, .awake);
-            try executeOperation(allocator, &library, symbol, operation, values);
-            const nanoseconds = elapsed(start, io);
-            kernel_total_ns += nanoseconds;
-            try timings.append(allocator, .{ .task = task.name, .nanoseconds = nanoseconds });
-        }
-    }
-
-    const last_task = graph.taskById(pipeline.tasks[pipeline.tasks.len - 1]);
-    const result_buffer = last_task.output orelse if (last_task.inputs.len != 0)
-        last_task.inputs[0]
-    else
-        return Error.MissingValue;
-    return .{
-        .result = .{
-            .name = graph.bufferById(result_buffer).name,
-            .value = values[@intCast(result_buffer)] orelse return Error.MissingValue,
-        },
-        .library_load_ns = library_load_ns,
-        .kernel_total_ns = kernel_total_ns,
-        .task_timings = try timings.toOwnedSlice(allocator),
-    };
+    var session = try Session.init(allocator, io, library_path);
+    defer session.deinit();
+    return session.run(allocator, graph, inputs);
 }
 
 fn executeOperation(

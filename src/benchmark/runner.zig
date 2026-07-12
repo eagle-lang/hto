@@ -1,0 +1,368 @@
+const std = @import("std");
+const GraphIR = @import("../ir/tir.zig");
+const Cpu = @import("../runtime/cpu.zig");
+const LlvmRuntime = @import("../runtime/llvm.zig");
+const Statistics = @import("statistics.zig");
+
+pub const Options = struct {
+    warmups: usize = 10,
+    repetitions: usize = 30,
+    bootstrap_iterations: usize = 2000,
+    seed: u64 = 0x48544f5f42454e43,
+    generated_input_size: ?usize = null,
+};
+
+pub const ParsedArguments = struct {
+    options: Options,
+    input_assignments: []const []const u8,
+};
+
+pub const Configuration = enum { zig_reference, llvm_o3 };
+
+pub const Row = struct {
+    configuration: []const u8,
+    repetition: usize,
+    order_index: usize,
+    is_warmup: bool,
+    input_size: usize,
+    end_to_end_ns: u64,
+    kernel_ns: u64,
+    correct: bool,
+    max_absolute_error: f32,
+    max_relative_error: f32,
+};
+
+pub const NamedSummary = struct {
+    configuration: []const u8,
+    statistics: Statistics.Summary,
+};
+
+pub const Result = struct {
+    csv_path: []const u8,
+    json_path: []const u8,
+    reference_summary: Statistics.Summary,
+    llvm_summary: Statistics.Summary,
+    effect: Statistics.Effect,
+};
+
+pub fn parseArguments(allocator: std.mem.Allocator, arguments: []const []const u8) !ParsedArguments {
+    var options: Options = .{};
+    var inputs = try std.ArrayList([]const u8).initCapacity(allocator, 0);
+    for (arguments) |argument| {
+        if (parseOptionValue(argument, "--warmups=")) |value| {
+            options.warmups = try parseUnsigned(usize, value);
+        } else if (parseOptionValue(argument, "--repetitions=")) |value| {
+            options.repetitions = try parseUnsigned(usize, value);
+        } else if (parseOptionValue(argument, "--bootstrap=")) |value| {
+            options.bootstrap_iterations = try parseUnsigned(usize, value);
+        } else if (parseOptionValue(argument, "--seed=")) |value| {
+            options.seed = try parseUnsigned(u64, value);
+        } else if (parseOptionValue(argument, "--size=")) |value| {
+            options.generated_input_size = try parseUnsigned(usize, value);
+        } else if (std.mem.startsWith(u8, argument, "--")) {
+            return error.UnknownBenchmarkOption;
+        } else {
+            try inputs.append(allocator, argument);
+        }
+    }
+    if (options.repetitions < 2 or options.bootstrap_iterations < 100)
+        return error.InvalidBenchmarkOptions;
+    if (options.generated_input_size != null and inputs.items.len != 0)
+        return error.ConflictingBenchmarkInputs;
+    if (options.generated_input_size == null and inputs.items.len == 0)
+        return error.MissingBenchmarkInputs;
+    if (options.generated_input_size == 0) return error.InvalidBenchmarkOptions;
+    return .{ .options = options, .input_assignments = try inputs.toOwnedSlice(allocator) };
+}
+
+pub fn prepareInputs(
+    allocator: std.mem.Allocator,
+    graph: GraphIR.ProgramIR,
+    parsed: ParsedArguments,
+) ![]Cpu.Input {
+    if (parsed.options.generated_input_size) |size| return generateInputs(allocator, graph, size);
+    const inputs = try allocator.alloc(Cpu.Input, parsed.input_assignments.len);
+    for (parsed.input_assignments, inputs) |assignment, *input| input.* = try Cpu.parseInput(allocator, assignment);
+    return inputs;
+}
+
+pub fn run(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    source_path: []const u8,
+    graph: GraphIR.ProgramIR,
+    library_path: []const u8,
+    compilation_ns: u64,
+    inputs: []const Cpu.Input,
+    options: Options,
+) !Result {
+    var oracle_interpreter = Cpu.Interpreter.init(allocator);
+    const oracle = try oracle_interpreter.execute(graph, inputs);
+    var llvm_session = try LlvmRuntime.Session.init(allocator, io, library_path);
+    defer llvm_session.deinit();
+
+    const total_rows = (options.warmups + options.repetitions) * 2;
+    var rows = try std.ArrayList(Row).initCapacity(allocator, total_rows);
+    const reference_samples = try allocator.alloc(u64, options.repetitions);
+    const llvm_samples = try allocator.alloc(u64, options.repetitions);
+    const input_size = inputElementCount(inputs);
+    var rng = Statistics.Rng.init(options.seed);
+
+    try runRounds(
+        allocator,
+        io,
+        graph,
+        inputs,
+        oracle,
+        &llvm_session,
+        options.warmups,
+        true,
+        &rng,
+        &rows,
+        null,
+        null,
+        input_size,
+    );
+    try runRounds(
+        allocator,
+        io,
+        graph,
+        inputs,
+        oracle,
+        &llvm_session,
+        options.repetitions,
+        false,
+        &rng,
+        &rows,
+        reference_samples,
+        llvm_samples,
+        input_size,
+    );
+
+    const reference_summary = try Statistics.summarize(
+        allocator,
+        reference_samples,
+        options.bootstrap_iterations,
+        options.seed ^ 0x1111,
+    );
+    const llvm_summary = try Statistics.summarize(
+        allocator,
+        llvm_samples,
+        options.bootstrap_iterations,
+        options.seed ^ 0x2222,
+    );
+    const effect = try Statistics.pairedEffect(
+        allocator,
+        reference_samples,
+        llvm_samples,
+        options.bootstrap_iterations,
+        options.seed ^ 0x3333,
+    );
+
+    const program_name = std.fs.path.stem(source_path);
+    const result_directory = try std.fs.path.join(allocator, &.{ "results", program_name });
+    try std.Io.Dir.cwd().createDirPath(io, result_directory);
+    const timestamp = std.Io.Clock.real.now(io).nanoseconds;
+    const csv_name = try std.fmt.allocPrint(allocator, "benchmark-{d}.csv", .{timestamp});
+    const json_name = try std.fmt.allocPrint(allocator, "benchmark-{d}.json", .{timestamp});
+    const csv_path = try std.fs.path.join(allocator, &.{ result_directory, csv_name });
+    const json_path = try std.fs.path.join(allocator, &.{ result_directory, json_name });
+    try writeCsv(allocator, io, csv_path, rows.items);
+    try writeJson(
+        allocator,
+        io,
+        json_path,
+        source_path,
+        options,
+        compilation_ns,
+        llvm_session.library_load_ns,
+        rows.items,
+        reference_summary,
+        llvm_summary,
+        effect,
+    );
+
+    return .{
+        .csv_path = csv_path,
+        .json_path = json_path,
+        .reference_summary = reference_summary,
+        .llvm_summary = llvm_summary,
+        .effect = effect,
+    };
+}
+
+fn runRounds(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    graph: GraphIR.ProgramIR,
+    inputs: []const Cpu.Input,
+    oracle: Cpu.Result,
+    llvm_session: *LlvmRuntime.Session,
+    count: usize,
+    is_warmup: bool,
+    rng: *Statistics.Rng,
+    rows: *std.ArrayList(Row),
+    reference_samples: ?[]u64,
+    llvm_samples: ?[]u64,
+    input_size: usize,
+) !void {
+    for (0..count) |repetition| {
+        var order = [_]Configuration{ .zig_reference, .llvm_o3 };
+        if (rng.next() & 1 == 1) std.mem.swap(Configuration, &order[0], &order[1]);
+        for (order, 0..) |configuration, order_index| {
+            var trial_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer trial_arena.deinit();
+            const trial_allocator = trial_arena.allocator();
+            const start = std.Io.Clock.Timestamp.now(io, .awake);
+            var kernel_ns: u64 = 0;
+            const comparison = switch (configuration) {
+                .zig_reference => comparison: {
+                    var interpreter = Cpu.Interpreter.init(trial_allocator);
+                    const result = try interpreter.execute(graph, inputs);
+                    break :comparison try LlvmRuntime.compare(oracle, result, 1e-6, 1e-5);
+                },
+                .llvm_o3 => comparison: {
+                    const execution = try llvm_session.run(trial_allocator, graph, inputs);
+                    kernel_ns = execution.kernel_total_ns;
+                    break :comparison try LlvmRuntime.compare(oracle, execution.result, 1e-6, 1e-5);
+                },
+            };
+            const end_to_end_ns: u64 = @intCast(start.untilNow(io).raw.nanoseconds);
+            if (!comparison.passed) return error.CorrectnessValidationFailed;
+            if (!is_warmup) switch (configuration) {
+                .zig_reference => reference_samples.?[repetition] = end_to_end_ns,
+                .llvm_o3 => llvm_samples.?[repetition] = end_to_end_ns,
+            };
+            try rows.append(allocator, .{
+                .configuration = @tagName(configuration),
+                .repetition = repetition,
+                .order_index = order_index,
+                .is_warmup = is_warmup,
+                .input_size = input_size,
+                .end_to_end_ns = end_to_end_ns,
+                .kernel_ns = if (configuration == .zig_reference) end_to_end_ns else kernel_ns,
+                .correct = comparison.passed,
+                .max_absolute_error = comparison.max_absolute_error,
+                .max_relative_error = comparison.max_relative_error,
+            });
+        }
+    }
+}
+
+fn generateInputs(allocator: std.mem.Allocator, graph: GraphIR.ProgramIR, size: usize) ![]Cpu.Input {
+    var inputs = try std.ArrayList(Cpu.Input).initCapacity(allocator, 0);
+    var names = std.StringHashMap(void).init(allocator);
+    defer names.deinit();
+    for (graph.buffers) |buffer| {
+        if (buffer.producer != null or names.contains(buffer.name)) continue;
+        var required = false;
+        for (buffer.consumers) |consumer| {
+            for (graph.pipelines[0].tasks) |pipeline_task| {
+                if (consumer == pipeline_task) required = true;
+            }
+        }
+        if (!required) continue;
+        try names.put(buffer.name, {});
+        const values = try allocator.alloc(f32, size);
+        for (values, 0..) |*value, index| {
+            value.* = @as(f32, @floatFromInt((index + buffer.id * 17) % 1024)) / 1024.0;
+        }
+        try inputs.append(allocator, .{ .name = buffer.name, .value = .{ .f32_array = values } });
+    }
+    return inputs.toOwnedSlice(allocator);
+}
+
+fn inputElementCount(inputs: []const Cpu.Input) usize {
+    for (inputs) |input| switch (input.value) {
+        .f32_array => |values| return values.len,
+        .f32_scalar => {},
+    };
+    return 0;
+}
+
+fn writeCsv(allocator: std.mem.Allocator, io: std.Io, path: []const u8, rows: []const Row) !void {
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    try output.writer.writeAll(
+        "configuration,repetition,order_index,is_warmup,input_size,end_to_end_ns,kernel_ns,correct,max_absolute_error,max_relative_error\n",
+    );
+    for (rows) |row| try output.writer.print("{s},{d},{d},{s},{d},{d},{d},{s},{d},{d}\n", .{
+        row.configuration,
+        row.repetition,
+        row.order_index,
+        if (row.is_warmup) "true" else "false",
+        row.input_size,
+        row.end_to_end_ns,
+        row.kernel_ns,
+        if (row.correct) "true" else "false",
+        row.max_absolute_error,
+        row.max_relative_error,
+    });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = output.written() });
+}
+
+fn writeJson(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    source_path: []const u8,
+    options: Options,
+    compilation_ns: u64,
+    library_load_ns: u64,
+    rows: []const Row,
+    reference_summary: Statistics.Summary,
+    llvm_summary: Statistics.Summary,
+    effect: Statistics.Effect,
+) !void {
+    const value = .{
+        .schema_version = 1,
+        .source_path = source_path,
+        .options = options,
+        .compilation_ns = compilation_ns,
+        .library_load_ns = library_load_ns,
+        .configurations = [_][]const u8{ "zig_reference", "llvm_o3" },
+        .raw_measurements = rows,
+        .summaries = [_]NamedSummary{
+            .{ .configuration = "zig_reference", .statistics = reference_summary },
+            .{ .configuration = "llvm_o3", .statistics = llvm_summary },
+        },
+        .effect = .{
+            .baseline = "zig_reference",
+            .treatment = "llvm_o3",
+            .speedup_ratio = effect.speedup_ratio,
+            .speedup_ci_low = effect.speedup_ci_low,
+            .speedup_ci_high = effect.speedup_ci_high,
+            .paired_cohens_dz = effect.paired_cohens_dz,
+        },
+    };
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    try output.writer.print("{f}\n", .{std.json.fmt(value, .{ .whitespace = .indent_2 })});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = output.written() });
+}
+
+fn parseOptionValue(argument: []const u8, prefix: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, argument, prefix)) return null;
+    return argument[prefix.len..];
+}
+
+fn parseUnsigned(comptime T: type, value: []const u8) !T {
+    if (value.len == 0) return error.InvalidBenchmarkOptions;
+    return std.fmt.parseUnsigned(T, value, 10) catch error.InvalidBenchmarkOptions;
+}
+
+const testing = std.testing;
+
+test "benchmark arguments parse reproducible generated inputs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try parseArguments(arena.allocator(), &.{
+        "--warmups=3",
+        "--repetitions=12",
+        "--bootstrap=500",
+        "--seed=42",
+        "--size=4096",
+    });
+    try testing.expectEqual(@as(usize, 3), parsed.options.warmups);
+    try testing.expectEqual(@as(usize, 12), parsed.options.repetitions);
+    try testing.expectEqual(@as(?usize, 4096), parsed.options.generated_input_size);
+    try testing.expectEqual(@as(u64, 42), parsed.options.seed);
+}

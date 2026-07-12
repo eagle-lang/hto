@@ -1,7 +1,7 @@
 # A mixed CPU-GPU pipeline using automatic placement for data-parallel stages.
 #
-# The scheduler will eventually compare CPU and GPU costs for @auto tasks. The
-# language describes logical GPU work; Metal is the first concrete GPU backend.
+# The scheduler compares CPU and GPU costs for @auto tasks. The language
+# describes logical GPU work; Metal is the first concrete GPU backend.
 
 task normalize(input: array<f32>) -> normalized: array<f32> @auto {
     map(input) using identity -> normalized;
