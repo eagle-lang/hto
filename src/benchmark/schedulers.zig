@@ -8,6 +8,8 @@ const Scheduler = @import("../scheduler/scheduler.zig");
 const Benchmark = @import("runner.zig");
 const Statistics = @import("statistics.zig");
 
+const log = std.log.scoped(.scheduler_benchmark);
+
 const policies = [_]Scheduler.Policy{
     .cpu_only,
     .gpu_only,
@@ -253,7 +255,18 @@ fn runRounds(
                 metal_session,
             );
             const comparison = try Llvm.compare(oracle, execution.result, 1e-5, 1e-4);
-            if (!comparison.passed) return error.CorrectnessValidationFailed;
+            if (!comparison.passed) {
+                log.err(
+                    "{s} failed correctness at input size {d}: max absolute error={d}, max relative error={d}",
+                    .{
+                        named_plan.configuration,
+                        input_size,
+                        comparison.max_absolute_error,
+                        comparison.max_relative_error,
+                    },
+                );
+                return error.CorrectnessValidationFailed;
+            }
             if (!is_warmup) samples.?[configuration_index][repetition] = execution.end_to_end_ns;
             try rows.append(allocator, .{
                 .configuration = named_plan.configuration,
@@ -360,6 +373,8 @@ fn writeJson(
             .confidence_interval = "deterministic percentile bootstrap",
             .effect_size = "paired Cohen's dz",
             .effect_ratio = "paired baseline mean / treatment mean",
+            .cpu_sum = "ordered f64 accumulator rounded once to f32",
+            .metal_sum = "power-of-two f32 threadgroup tree with at most 256 lanes",
             .absolute_tolerance = 1e-5,
             .relative_tolerance = 1e-4,
         },

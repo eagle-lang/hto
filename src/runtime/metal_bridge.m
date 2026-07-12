@@ -179,8 +179,16 @@ int hto_metal_run_buffers(
         unsigned long dispatch_length = (unsigned long)length;
         [encoder setBytes:&dispatch_length length:sizeof(dispatch_length) atIndex:input_count + 1];
 
-        const NSUInteger threads = reduction ? 1 : length;
-        const NSUInteger group_width = MIN(threads, pipeline.maxTotalThreadsPerThreadgroup);
+        NSUInteger threads = length;
+        NSUInteger group_width = MIN(threads, pipeline.maxTotalThreadsPerThreadgroup);
+        if (reduction) {
+            // The generated reduction uses a fixed 256-element threadgroup
+            // array and requires a power-of-two width for tree reduction.
+            const NSUInteger upper_bound = MIN((NSUInteger)256, pipeline.maxTotalThreadsPerThreadgroup);
+            group_width = 1;
+            while ((group_width << 1) <= upper_bound) group_width <<= 1;
+            threads = group_width; // exactly one threadgroup
+        }
         [encoder dispatchThreads:MTLSizeMake(threads, 1, 1)
            threadsPerThreadgroup:MTLSizeMake(group_width, 1, 1)];
         [encoder endEncoding];
