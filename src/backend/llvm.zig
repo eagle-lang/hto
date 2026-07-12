@@ -268,6 +268,7 @@ pub const Backend = struct {
             return Error.InvalidKernel;
 
         const f32_type = llvm.LLVMFloatTypeInContext(self.context);
+        const f64_type = llvm.LLVMDoubleTypeInContext(self.context);
         const i64_type = llvm.LLVMInt64TypeInContext(self.context);
         const pointer_type = llvm.LLVMPointerTypeInContext(self.context, 0);
         var parameter_types = [_]llvm.LLVMTypeRef{ pointer_type, pointer_type, i64_type };
@@ -293,7 +294,7 @@ pub const Backend = struct {
         _ = llvm.LLVMBuildBr(builder, loop);
         llvm.LLVMPositionBuilderAtEnd(builder, loop);
         const index = llvm.LLVMBuildPhi(builder, i64_type, "i");
-        const accumulator = llvm.LLVMBuildPhi(builder, f32_type, "accumulator");
+        const accumulator = llvm.LLVMBuildPhi(builder, f64_type, "accumulator");
         const length = llvm.LLVMGetParam(function, 2);
         const condition = llvm.LLVMBuildICmp(builder, llvm.LLVMIntULT, index, length, "in_bounds");
         _ = llvm.LLVMBuildCondBr(builder, condition, body, exit);
@@ -303,17 +304,19 @@ pub const Backend = struct {
         var indices = [_]llvm.LLVMValueRef{index};
         const address = llvm.LLVMBuildInBoundsGEP2(builder, f32_type, input_pointer, &indices, 1, "input_ptr");
         const value = llvm.LLVMBuildLoad2(builder, f32_type, address, "input");
-        const accumulated = llvm.LLVMBuildFAdd(builder, accumulator, value, "accumulated");
+        const extended = llvm.LLVMBuildFPExt(builder, value, f64_type, "input_f64");
+        const accumulated = llvm.LLVMBuildFAdd(builder, accumulator, extended, "accumulated");
         const next = llvm.LLVMBuildAdd(builder, index, llvm.LLVMConstInt(i64_type, 1, 0), "next");
         _ = llvm.LLVMBuildBr(builder, loop);
         var index_values = [_]llvm.LLVMValueRef{ llvm.LLVMConstInt(i64_type, 0, 0), next };
-        var accumulator_values = [_]llvm.LLVMValueRef{ llvm.LLVMConstReal(f32_type, 0), accumulated };
+        var accumulator_values = [_]llvm.LLVMValueRef{ llvm.LLVMConstReal(f64_type, 0), accumulated };
         var incoming_blocks = [_]llvm.LLVMBasicBlockRef{ entry, body };
         llvm.LLVMAddIncoming(index, &index_values, &incoming_blocks, 2);
         llvm.LLVMAddIncoming(accumulator, &accumulator_values, &incoming_blocks, 2);
 
         llvm.LLVMPositionBuilderAtEnd(builder, exit);
-        _ = llvm.LLVMBuildStore(builder, accumulator, llvm.LLVMGetParam(function, 1));
+        const rounded = llvm.LLVMBuildFPTrunc(builder, accumulator, f32_type, "result_f32");
+        _ = llvm.LLVMBuildStore(builder, rounded, llvm.LLVMGetParam(function, 1));
         _ = llvm.LLVMBuildRetVoid(builder);
     }
 
@@ -416,7 +419,7 @@ test "LLVM backend emits and verifies an f32 add loop" {
     try testing.expect(std.mem.indexOf(u8, optimized, "define void @add") != null);
 }
 
-test "LLVM backend emits and verifies a strict f32 sum reduction" {
+test "LLVM backend emits and verifies an f64-accumulated f32 sum reduction" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -432,6 +435,8 @@ test "LLVM backend emits and verifies a strict f32 sum reduction" {
     defer backend.deinit();
     try backend.emit(.{ .kernels = &kernels });
     const text = try backend.toString(allocator);
-    try testing.expect(std.mem.indexOf(u8, text, "phi float") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "phi double") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "fpext float") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "fptrunc double") != null);
     try testing.expect(std.mem.indexOf(u8, text, "store float") != null);
 }
