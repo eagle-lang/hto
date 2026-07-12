@@ -5,14 +5,21 @@ pub const TaskId = u32;
 pub const BufferId = u32;
 const unbound_buffer = std.math.maxInt(BufferId);
 
-pub const OperationKind = enum { map, reduce };
-pub const Opcode = enum { identity, square, add, multiply, sum };
+pub const OperationKind = enum { map, reduce, matmul };
+pub const Opcode = enum { identity, square, add, multiply, sum, matmul };
+
+pub const MatmulShape = struct {
+    rows: Ast.Dimension,
+    inner: Ast.Dimension,
+    columns: Ast.Dimension,
+};
 
 pub const OperationIR = struct {
     kind: OperationKind,
     opcode: Opcode,
     inputs: []BufferId,
     output: BufferId,
+    matmul_shape: ?MatmulShape = null,
 };
 
 pub const CostFeatures = struct {
@@ -231,6 +238,7 @@ pub const Builder = struct {
             const data_operation, const kind: OperationKind = switch (operation) {
                 .map => |map| .{ map, .map },
                 .reduce => |reduce| .{ reduce, .reduce },
+                .matmul => |matmul| .{ matmul, .matmul },
             };
             var inputs = try std.ArrayList(BufferId).initCapacity(self.allocator, data_operation.inputs.len);
             for (data_operation.inputs) |input| {
@@ -242,6 +250,7 @@ pub const Builder = struct {
                 .opcode = parseOpcode(data_operation.operator.name) orelse return LowerError.InvalidOperation,
                 .inputs = try inputs.toOwnedSlice(self.allocator),
                 .output = task_ir.output orelse return LowerError.InvalidOperation,
+                .matmul_shape = if (kind == .matmul) try matmulShape(task, data_operation) else null,
             });
         }
         return operations.toOwnedSlice(self.allocator);
@@ -265,6 +274,41 @@ fn parameterIndex(params: []const Ast.Parameter, name: []const u8) ?usize {
         if (std.mem.eql(u8, param.name, name)) return index;
     }
     return null;
+}
+
+fn matmulShape(task: Ast.TaskDeclaration, operation: Ast.DataParallelOperation) LowerError!MatmulShape {
+    if (operation.inputs.len != 2) return LowerError.InvalidOperation;
+    const left_index = parameterIndex(task.params, operation.inputs[0].name) orelse return LowerError.InvalidOperation;
+    const right_index = parameterIndex(task.params, operation.inputs[1].name) orelse return LowerError.InvalidOperation;
+    const left = switch (task.params[left_index].shape) {
+        .matrix => |shape| shape,
+        else => return LowerError.InvalidOperation,
+    };
+    const right = switch (task.params[right_index].shape) {
+        .matrix => |shape| shape,
+        else => return LowerError.InvalidOperation,
+    };
+    const output = switch ((task.output orelse return LowerError.InvalidOperation).shape) {
+        .matrix => |shape| shape,
+        else => return LowerError.InvalidOperation,
+    };
+    if (!dimensionEql(left.columns, right.rows) or
+        !dimensionEql(left.rows, output.rows) or
+        !dimensionEql(right.columns, output.columns)) return LowerError.InvalidOperation;
+    return .{ .rows = left.rows, .inner = left.columns, .columns = right.columns };
+}
+
+fn dimensionEql(left: Ast.Dimension, right: Ast.Dimension) bool {
+    return switch (left) {
+        .constant => |value| switch (right) {
+            .constant => |other| value == other,
+            else => false,
+        },
+        .symbolic => |value| switch (right) {
+            .symbolic => |other| std.mem.eql(u8, value, other),
+            else => false,
+        },
+    };
 }
 
 fn parseOpcode(name: []const u8) ?Opcode {
@@ -319,4 +363,22 @@ test "Graph IR creates external buffers for unbound parameters" {
     try testing.expectEqual(@as(usize, 3), ir.buffers.len);
     try testing.expect(ir.bufferById(ir.tasks[0].inputs[0]).producer == null);
     try testing.expect(ir.bufferById(ir.tasks[0].inputs[1]).producer == null);
+}
+
+test "Graph IR preserves matrix multiplication dimensions" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const program = try parseForTest(
+        allocator,
+        "task multiply(a: matrix<f32>[2,3], b: matrix<f32>[3,4]) -> out: matrix<f32>[2,4] { matmul(a,b) -> out; }",
+    );
+    var builder = Builder.init(allocator);
+    const ir = try builder.lowerProgram(program);
+    const operation = ir.tasks[0].operations[0];
+    try testing.expectEqual(OperationKind.matmul, operation.kind);
+    try testing.expectEqual(Opcode.matmul, operation.opcode);
+    try testing.expectEqual(@as(u64, 2), operation.matmul_shape.?.rows.constant);
+    try testing.expectEqual(@as(u64, 3), operation.matmul_shape.?.inner.constant);
+    try testing.expectEqual(@as(u64, 4), operation.matmul_shape.?.columns.constant);
 }

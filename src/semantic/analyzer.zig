@@ -68,6 +68,7 @@ pub const Analyzer = struct {
             const output_ref = switch (operation) {
                 .map => |map| map.output,
                 .reduce => |reduce| reduce.output,
+                .matmul => |matmul| matmul.output,
             };
             if (wrote_output) try self.report("task output has more than one writer", output_ref.span);
             wrote_output = true;
@@ -75,8 +76,50 @@ pub const Analyzer = struct {
             switch (operation) {
                 .map => |map| try self.analyzeMap(task, map, &symbols),
                 .reduce => |reduce| try self.analyzeReduce(task, reduce, &symbols),
+                .matmul => |matmul| try self.analyzeMatmul(task, matmul, &symbols),
             }
         }
+    }
+
+    fn analyzeMatmul(
+        self: *Analyzer,
+        task: Ast.TaskDeclaration,
+        operation: Ast.DataParallelOperation,
+        symbols: *const std.StringHashMap(Ast.Parameter),
+    ) !void {
+        const output = try self.requireDeclaredOutput(task, operation.output);
+        if (output == null) return;
+        if (operation.inputs.len != 2) {
+            try self.report("matmul requires exactly two input matrices", operation.span);
+            return;
+        }
+
+        const left = symbols.get(operation.inputs[0].name) orelse {
+            try self.report("operation reads an undefined value", operation.inputs[0].span);
+            return;
+        };
+        const right = symbols.get(operation.inputs[1].name) orelse {
+            try self.report("operation reads an undefined value", operation.inputs[1].span);
+            return;
+        };
+        const left_shape = (try explicitMatrixShape(left, operation.inputs[0].span, self)) orelse return;
+        const right_shape = (try explicitMatrixShape(right, operation.inputs[1].span, self)) orelse return;
+        const output_shape = (try explicitMatrixShape(output.?, operation.output.span, self)) orelse return;
+
+        const left_scalar = types.containerScalar(left.type_expr) orelse return;
+        const right_scalar = types.containerScalar(right.type_expr) orelse return;
+        const output_scalar = types.containerScalar(output.?.type_expr) orelse return;
+        if (left_scalar != right_scalar or left_scalar != output_scalar) {
+            try self.report("matmul inputs and output must use the same element type", operation.span);
+        } else if (!types.isNumericScalar(left_scalar)) {
+            try self.report("matmul requires a numeric element type", operation.span);
+        }
+
+        if (!types.dimensionEql(left_shape.columns, right_shape.rows))
+            try self.report("matmul inner dimensions do not match", operation.inputs[1].span);
+        if (!types.dimensionEql(left_shape.rows, output_shape.rows) or
+            !types.dimensionEql(right_shape.columns, output_shape.columns))
+            try self.report("matmul output shape must be [left rows, right columns]", operation.output.span);
     }
 
     fn analyzeMap(
@@ -210,6 +253,27 @@ pub const Analyzer = struct {
     }
 };
 
+fn explicitMatrixShape(
+    parameter: Ast.Parameter,
+    span: diagnostics.Span,
+    analyzer: *Analyzer,
+) !?Ast.MatrixShape {
+    switch (parameter.type_expr) {
+        .matrix => {},
+        else => {
+            try analyzer.report("matmul operands must be matrices", span);
+            return null;
+        },
+    }
+    return switch (parameter.shape) {
+        .matrix => |shape| shape,
+        else => {
+            try analyzer.report("matmul requires explicit matrix dimensions", span);
+            return null;
+        },
+    };
+}
+
 const testing = std.testing;
 const Lexer = @import("../lexer/lexer.zig").Lexer;
 const Parser = @import("../parser/parser.zig").Parser;
@@ -295,4 +359,26 @@ test "semantic analysis rejects unknown operators and invalid arity" {
         "map operator received the wrong number of inputs",
         reporter.diagnostics.items[0].message,
     );
+}
+
+test "semantic analysis validates matrix multiplication dimensions" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var reporter = try diagnostics.Reporter.init(allocator);
+    const valid = try analyzeSource(
+        allocator,
+        "task multiply(a: matrix<f32>[m,k], b: matrix<f32>[k,n]) -> out: matrix<f32>[m,n] { matmul(a,b) -> out; }",
+        &reporter,
+    );
+    try testing.expect(valid);
+
+    var invalid_reporter = try diagnostics.Reporter.init(allocator);
+    const invalid = try analyzeSource(
+        allocator,
+        "task multiply(a: matrix<f32>[2,3], b: matrix<f32>[4,2]) -> out: matrix<f32>[2,2] { matmul(a,b) -> out; }",
+        &invalid_reporter,
+    );
+    try testing.expect(!invalid);
+    try testing.expectEqualStrings("matmul inner dimensions do not match", invalid_reporter.diagnostics.items[0].message);
 }

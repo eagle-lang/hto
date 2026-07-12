@@ -83,14 +83,32 @@ pub const Parser = struct {
     }
 
     fn parseOperation(self: *Parser) ParseErrors!Ast.Operation {
-        if (self.match(.Map)) return .{ .map = try self.parseDataParallelOperation() };
-        if (self.match(.Reduce)) return .{ .reduce = try self.parseDataParallelOperation() };
+        if (self.match(.Map)) return .{ .map = try self.parseNamedDataParallelOperation() };
+        if (self.match(.Reduce)) return .{ .reduce = try self.parseNamedDataParallelOperation() };
+        if (self.match(.Matmul)) {
+            const token = self.previous();
+            return .{ .matmul = try self.parseDataParallelOperation(.{
+                .name = token.Literal(),
+                .span = token.span(),
+            }, token.span()) };
+        }
         return ParseErrors.ExpectedOperation;
     }
 
-    fn parseDataParallelOperation(self: *Parser) ParseErrors!Ast.DataParallelOperation {
+    fn parseNamedDataParallelOperation(self: *Parser) ParseErrors!Ast.DataParallelOperation {
         const operation_span = self.previous().span();
         const operator = try self.consumeIdentifier();
+        return self.parseDataParallelOperation(.{
+            .name = operator.Literal(),
+            .span = operator.span(),
+        }, operation_span);
+    }
+
+    fn parseDataParallelOperation(
+        self: *Parser,
+        operator: Ast.NameRef,
+        operation_span: Ast.Span,
+    ) ParseErrors!Ast.DataParallelOperation {
         try self.consume(.LeftParenthesis);
         var inputs = try std.ArrayList(Ast.NameRef).initCapacity(self.allocator, 1);
         const first = try self.consumeIdentifier();
@@ -105,7 +123,7 @@ pub const Parser = struct {
 
         return .{
             .inputs = try inputs.toOwnedSlice(self.allocator),
-            .operator = .{ .name = operator.Literal(), .span = operator.span() },
+            .operator = operator,
             .output = .{ .name = output.Literal(), .span = output.span() },
             .span = operation_span,
         };
@@ -302,6 +320,20 @@ test "Parser preserves symbolic array and matrix dimensions" {
     try testing.expectEqualStrings("k", task.params[1].shape.matrix.columns.symbolic);
     try testing.expect(task.params[0].type_expr.array.*.scalar == .i32);
     try testing.expect(task.params[1].type_expr.matrix.*.scalar == .f16);
+}
+
+test "Parser recognizes first-class matrix multiplication" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const source = "task multiply(a: matrix<f32>[m,k], b: matrix<f32>[k,n]) -> out: matrix<f32>[m,n] { matmul(a,b) -> out; }";
+    const lexer = try Lexer.init(allocator, source);
+    const parser = try Parser.init(allocator, lexer);
+    const program = try parser.parse();
+    const operation = program.declarations[0].task.operations[0].matmul;
+    try testing.expectEqual(@as(usize, 2), operation.inputs.len);
+    try testing.expectEqualStrings("matmul", operation.operator.name);
+    try testing.expectEqualStrings("out", operation.output.name);
 }
 
 test "Parser parses a linear pipeline" {

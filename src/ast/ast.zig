@@ -71,9 +71,11 @@ pub const Shape = union(enum) {
 /// Example:
 ///   map add(left, right) -> output;
 ///   reduce sum(output) -> total;
+///   matmul(left, right) -> product;
 pub const Operation = union(enum) {
     map: DataParallelOperation,
     reduce: DataParallelOperation,
+    matmul: DataParallelOperation,
 };
 
 pub const DataParallelOperation = struct {

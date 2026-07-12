@@ -117,6 +117,7 @@ pub const Backend = struct {
         for (program.kernels) |kernel| switch (kernel.kind) {
             .map => try self.emitMap(kernel),
             .reduce => try self.emitReduce(kernel),
+            .matmul => try self.emitMatmul(kernel),
         };
         try self.verify();
     }
@@ -253,6 +254,7 @@ pub const Backend = struct {
             else
                 return Error.InvalidKernel,
             .sum => return Error.InvalidKernel,
+            .matmul => return Error.InvalidKernel,
         };
         const output_pointer = llvm.LLVMGetParam(function, @intCast(kernel.inputs.len));
         var output_indices = [_]llvm.LLVMValueRef{index};
@@ -350,6 +352,126 @@ pub const Backend = struct {
         _ = llvm.LLVMBuildRetVoid(builder);
     }
 
+    fn emitMatmul(self: *Backend, kernel: KernelIR.Kernel) Error!void {
+        if (kernel.opcode != .matmul or kernel.inputs.len != 2 or
+            kernel.inputs[0].type.container != .matrix or kernel.inputs[1].type.container != .matrix or
+            kernel.output.type.container != .matrix or
+            kernel.inputs[0].type.scalar != kernel.inputs[1].type.scalar or
+            kernel.inputs[0].type.scalar != kernel.output.type.scalar)
+            return Error.InvalidKernel;
+
+        const element_type = self.llvmScalarType(kernel.output.type.scalar);
+        const floating_point = kernel.output.type.scalar == .f32;
+        const i64_type = llvm.LLVMInt64TypeInContext(self.context);
+        const pointer_type = llvm.LLVMPointerTypeInContext(self.context, 0);
+        var parameter_types = [_]llvm.LLVMTypeRef{
+            pointer_type,
+            pointer_type,
+            pointer_type,
+            i64_type,
+            i64_type,
+            i64_type,
+        };
+        const function_type = llvm.LLVMFunctionType(
+            llvm.LLVMVoidTypeInContext(self.context),
+            &parameter_types,
+            parameter_types.len,
+            0,
+        );
+        const function_name = try self.allocator.dupeZ(u8, kernel.name);
+        const function = llvm.LLVMAddFunction(self.module, function_name.ptr, function_type);
+        self.nameParameters(function, kernel);
+        self.addPointerAttributes(function, 2);
+
+        const entry = llvm.LLVMAppendBasicBlockInContext(self.context, function, "entry");
+        const outer_loop = llvm.LLVMAppendBasicBlockInContext(self.context, function, "outer.loop");
+        const outer_body = llvm.LLVMAppendBasicBlockInContext(self.context, function, "outer.body");
+        const inner_loop = llvm.LLVMAppendBasicBlockInContext(self.context, function, "inner.loop");
+        const inner_body = llvm.LLVMAppendBasicBlockInContext(self.context, function, "inner.body");
+        const inner_exit = llvm.LLVMAppendBasicBlockInContext(self.context, function, "inner.exit");
+        const exit = llvm.LLVMAppendBasicBlockInContext(self.context, function, "exit");
+        const builder = llvm.LLVMCreateBuilderInContext(self.context) orelse return Error.OutOfMemory;
+        defer llvm.LLVMDisposeBuilder(builder);
+
+        const rows = llvm.LLVMGetParam(function, 3);
+        const inner_size = llvm.LLVMGetParam(function, 4);
+        const columns = llvm.LLVMGetParam(function, 5);
+        const output_count = blk: {
+            llvm.LLVMPositionBuilderAtEnd(builder, entry);
+            const count = llvm.LLVMBuildMul(builder, rows, columns, "output.count");
+            _ = llvm.LLVMBuildBr(builder, outer_loop);
+            break :blk count;
+        };
+
+        llvm.LLVMPositionBuilderAtEnd(builder, outer_loop);
+        const output_index = llvm.LLVMBuildPhi(builder, i64_type, "output.index");
+        const output_in_bounds = llvm.LLVMBuildICmp(builder, llvm.LLVMIntULT, output_index, output_count, "output.in.bounds");
+        _ = llvm.LLVMBuildCondBr(builder, output_in_bounds, outer_body, exit);
+
+        llvm.LLVMPositionBuilderAtEnd(builder, outer_body);
+        const row = llvm.LLVMBuildUDiv(builder, output_index, columns, "row");
+        const column = llvm.LLVMBuildURem(builder, output_index, columns, "column");
+        _ = llvm.LLVMBuildBr(builder, inner_loop);
+
+        llvm.LLVMPositionBuilderAtEnd(builder, inner_loop);
+        const inner_index = llvm.LLVMBuildPhi(builder, i64_type, "inner.index");
+        const accumulator = llvm.LLVMBuildPhi(builder, element_type, "accumulator");
+        const inner_in_bounds = llvm.LLVMBuildICmp(builder, llvm.LLVMIntULT, inner_index, inner_size, "inner.in.bounds");
+        _ = llvm.LLVMBuildCondBr(builder, inner_in_bounds, inner_body, inner_exit);
+
+        llvm.LLVMPositionBuilderAtEnd(builder, inner_body);
+        const left_index = llvm.LLVMBuildAdd(
+            builder,
+            llvm.LLVMBuildMul(builder, row, inner_size, "left.row.offset"),
+            inner_index,
+            "left.index",
+        );
+        const right_index = llvm.LLVMBuildAdd(
+            builder,
+            llvm.LLVMBuildMul(builder, inner_index, columns, "right.row.offset"),
+            column,
+            "right.index",
+        );
+        var left_indices = [_]llvm.LLVMValueRef{left_index};
+        var right_indices = [_]llvm.LLVMValueRef{right_index};
+        const left_address = llvm.LLVMBuildInBoundsGEP2(builder, element_type, llvm.LLVMGetParam(function, 0), &left_indices, 1, "left.ptr");
+        const right_address = llvm.LLVMBuildInBoundsGEP2(builder, element_type, llvm.LLVMGetParam(function, 1), &right_indices, 1, "right.ptr");
+        const left_value = llvm.LLVMBuildLoad2(builder, element_type, left_address, "left.value");
+        const right_value = llvm.LLVMBuildLoad2(builder, element_type, right_address, "right.value");
+        const product = if (floating_point)
+            llvm.LLVMBuildFMul(builder, left_value, right_value, "product")
+        else
+            llvm.LLVMBuildMul(builder, left_value, right_value, "product");
+        const accumulated = if (floating_point)
+            llvm.LLVMBuildFAdd(builder, accumulator, product, "accumulated")
+        else
+            llvm.LLVMBuildAdd(builder, accumulator, product, "accumulated");
+        const next_inner = llvm.LLVMBuildAdd(builder, inner_index, llvm.LLVMConstInt(i64_type, 1, 0), "next.inner");
+        _ = llvm.LLVMBuildBr(builder, inner_loop);
+
+        var inner_values = [_]llvm.LLVMValueRef{ llvm.LLVMConstInt(i64_type, 0, 0), next_inner };
+        var accumulator_values = [_]llvm.LLVMValueRef{
+            if (floating_point) llvm.LLVMConstReal(element_type, 0) else llvm.LLVMConstInt(element_type, 0, 0),
+            accumulated,
+        };
+        var inner_blocks = [_]llvm.LLVMBasicBlockRef{ outer_body, inner_body };
+        llvm.LLVMAddIncoming(inner_index, &inner_values, &inner_blocks, 2);
+        llvm.LLVMAddIncoming(accumulator, &accumulator_values, &inner_blocks, 2);
+
+        llvm.LLVMPositionBuilderAtEnd(builder, inner_exit);
+        var output_indices = [_]llvm.LLVMValueRef{output_index};
+        const output_address = llvm.LLVMBuildInBoundsGEP2(builder, element_type, llvm.LLVMGetParam(function, 2), &output_indices, 1, "output.ptr");
+        _ = llvm.LLVMBuildStore(builder, accumulator, output_address);
+        const next_output = llvm.LLVMBuildAdd(builder, output_index, llvm.LLVMConstInt(i64_type, 1, 0), "next.output");
+        _ = llvm.LLVMBuildBr(builder, outer_loop);
+        var output_values = [_]llvm.LLVMValueRef{ llvm.LLVMConstInt(i64_type, 0, 0), next_output };
+        var output_blocks = [_]llvm.LLVMBasicBlockRef{ entry, inner_exit };
+        llvm.LLVMAddIncoming(output_index, &output_values, &output_blocks, 2);
+
+        llvm.LLVMPositionBuilderAtEnd(builder, exit);
+        _ = llvm.LLVMBuildRetVoid(builder);
+    }
+
     fn llvmScalarType(self: *Backend, scalar: @import("../ast/ast.zig").ScalarType) llvm.LLVMTypeRef {
         return switch (scalar) {
             .f32 => llvm.LLVMFloatTypeInContext(self.context),
@@ -368,7 +490,13 @@ pub const Backend = struct {
             kernel.output.name.ptr,
             kernel.output.name.len,
         );
-        llvm.LLVMSetValueName2(llvm.LLVMGetParam(function, @intCast(kernel.inputs.len + 1)), "length", 6);
+        if (kernel.kind == .matmul) {
+            llvm.LLVMSetValueName2(llvm.LLVMGetParam(function, 3), "rows", 4);
+            llvm.LLVMSetValueName2(llvm.LLVMGetParam(function, 4), "inner", 5);
+            llvm.LLVMSetValueName2(llvm.LLVMGetParam(function, 5), "columns", 7);
+        } else {
+            llvm.LLVMSetValueName2(llvm.LLVMGetParam(function, @intCast(kernel.inputs.len + 1)), "length", 6);
+        }
     }
 
     /// The runtime allocates distinct output buffers, so these aliasing and
@@ -481,4 +609,33 @@ test "LLVM backend emits and verifies an f64-accumulated f32 sum reduction" {
     try testing.expect(std.mem.indexOf(u8, text, "fpext float") != null);
     try testing.expect(std.mem.indexOf(u8, text, "fptrunc double") != null);
     try testing.expect(std.mem.indexOf(u8, text, "store float") != null);
+}
+
+test "LLVM backend emits and verifies matrix multiplication loops" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const matrix_shape = @import("../ast/ast.zig").Shape{ .matrix = .{
+        .rows = .{ .symbolic = "n" },
+        .columns = .{ .symbolic = "n" },
+    } };
+    const inputs = [_]KernelIR.Parameter{
+        .{ .name = "a", .type = .{ .scalar = .f32, .container = .matrix }, .shape = matrix_shape },
+        .{ .name = "b", .type = .{ .scalar = .f32, .container = .matrix }, .shape = matrix_shape },
+    };
+    const kernels = [_]KernelIR.Kernel{.{
+        .name = "multiply",
+        .kind = .matmul,
+        .opcode = .matmul,
+        .inputs = &inputs,
+        .output = .{ .name = "out", .type = .{ .scalar = .f32, .container = .matrix }, .shape = matrix_shape },
+    }};
+    var backend = try Backend.init(allocator, "llvm_matmul_test");
+    defer backend.deinit();
+    try backend.emit(.{ .kernels = &kernels });
+    const text = try backend.toString(allocator);
+    try testing.expect(std.mem.indexOf(u8, text, "inner.loop") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "fmul float") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "fadd float") != null);
+    try backend.optimize();
 }

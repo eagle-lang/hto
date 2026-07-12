@@ -78,6 +78,31 @@ int hto_metal_run_buffers(
     return 1;
 }
 
+int hto_metal_run_matmul_buffers(
+    void *session,
+    const char *kernel_name,
+    void *left,
+    void *right,
+    void *output,
+    size_t rows,
+    size_t inner,
+    size_t columns,
+    uint64_t *gpu_ns,
+    char **error_message
+) {
+    (void)session;
+    (void)kernel_name;
+    (void)left;
+    (void)right;
+    (void)output;
+    (void)rows;
+    (void)inner;
+    (void)columns;
+    if (gpu_ns != NULL) *gpu_ns = 0;
+    if (error_message != NULL) *error_message = NULL;
+    return 1;
+}
+
 void hto_metal_error_free(char *message) {
     (void)message;
 }

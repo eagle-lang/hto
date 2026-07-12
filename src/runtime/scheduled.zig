@@ -126,7 +126,20 @@ pub fn execute(
                     );
                 }
                 const input_length = states[@intCast(operation.inputs[0])].element_count;
-                const output_length: usize = if (operation.kind == .reduce) 1 else input_length;
+                const dimensions = if (operation.kind == .matmul)
+                    try Cpu.resolveMatmulDimensionsForLengths(
+                        operation,
+                        input_length,
+                        states[@intCast(operation.inputs[1])].element_count,
+                    )
+                else
+                    null;
+                const output_length: usize = if (operation.kind == .reduce)
+                    1
+                else if (dimensions) |resolved|
+                    try resolved.outputElementCount()
+                else
+                    input_length;
                 const output_index: usize = @intCast(operation.output);
                 if (states[output_index].gpu) |*old_buffer| old_buffer.deinit();
                 const allocation_start = std.Io.Clock.Timestamp.now(io, .awake);
@@ -137,14 +150,23 @@ pub fn execute(
                 states[output_index].element_count = output_length;
                 states[output_index].residency = .gpu_only;
                 values[output_index] = null;
-                const timing = try metal_session.runBuffers(
-                    allocator,
-                    symbol,
-                    input_buffers,
-                    states[output_index].gpu.?,
-                    input_length,
-                    operation.kind == .reduce,
-                );
+                const timing = if (dimensions) |resolved|
+                    try metal_session.runMatmulBuffers(
+                        symbol,
+                        input_buffers[0],
+                        input_buffers[1],
+                        states[output_index].gpu.?,
+                        resolved,
+                    )
+                else
+                    try metal_session.runBuffers(
+                        allocator,
+                        symbol,
+                        input_buffers,
+                        states[output_index].gpu.?,
+                        input_length,
+                        operation.kind == .reduce,
+                    );
                 gpu_host_ns += timing.host_ns;
                 gpu_device_ns += timing.gpu_ns;
                 try timings.append(allocator, .{

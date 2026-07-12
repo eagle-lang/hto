@@ -233,11 +233,11 @@ test "Lexer - scans punctuation and EOF token" {
 }
 
 test "Lexer - scans keywords, portable scalar names, and device directives" {
-    const source = "task pipeline matrix array string bool i8 i16 i32 i64 u8 u16 u32 u64 f16 f32 f64 @gpu @cpu @auto map reduce return";
+    const source = "task pipeline matrix array string bool i8 i16 i32 i64 u8 u16 u32 u64 f16 f32 f64 @gpu @cpu @auto map reduce matmul return";
     const lex = try Lexer.init(std.testing.allocator_instance.allocator(), source);
     const output = try lex.scan();
 
-    try testing.expectEqual(@as(usize, 24), output.items.len);
+    try testing.expectEqual(@as(usize, 25), output.items.len);
     try expectToken(output.items[0], .Task, "task");
     try expectToken(output.items[1], .Pipeline, "pipeline");
     try expectToken(output.items[2], .Matrix, "matrix");
@@ -260,8 +260,9 @@ test "Lexer - scans keywords, portable scalar names, and device directives" {
     try expectToken(output.items[19], .OnAuto, "@auto");
     try expectToken(output.items[20], .Map, "map");
     try expectToken(output.items[21], .Reduce, "reduce");
-    try expectToken(output.items[22], .Return, "return");
-    try expectToken(output.items[23], .EOF, "");
+    try expectToken(output.items[22], .Matmul, "matmul");
+    try expectToken(output.items[23], .Return, "return");
+    try expectToken(output.items[24], .EOF, "");
 
     lex.close();
 }

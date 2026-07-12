@@ -25,6 +25,9 @@ pub const Row = struct {
     configuration: []const u8,
     input_count: usize,
     input_size: usize,
+    /// Regression axis for execution. Matmul records approximately 2MNK,
+    /// while transfer regressions continue to use input bytes.
+    work_units: u64 = 0,
     repetition: usize,
     order_index: usize,
     is_warmup: bool,
@@ -45,6 +48,7 @@ pub const LinearFit = struct {
 pub const OperationModel = struct {
     task: []const u8,
     opcode: []const u8,
+    execution_unit: []const u8 = "elements",
     cpu_execution: LinearFit,
     gpu_host_execution: LinearFit,
     gpu_device_execution: LinearFit,
@@ -232,6 +236,10 @@ pub fn calibratedTaskCosts(
         const operation = task.operations[0];
         const model = findModel(models, task.name, @tagName(operation.opcode)) orelse
             return error.MissingCalibrationModel;
+        const execution_units: u64 = if (std.mem.eql(u8, model.execution_unit, "estimated_operations"))
+            Scheduler.operationWorkUnits(operation, @intCast(element_count))
+        else
+            @intCast(element_count);
         const output_bytes: u64 = if (operation.kind == .reduce) @sizeOf(f32) else element_bytes;
         const upload_one = evaluateFit(upload_fit, @floatFromInt(element_bytes));
         const input_uploads = std.math.mul(u64, upload_one, @intCast(operation.inputs.len)) catch
@@ -240,10 +248,10 @@ pub fn calibratedTaskCosts(
         cost.* = .{
             .task_id = task.id,
             .element_count = element_count,
-            .cpu_ns = evaluateFit(model.cpu_execution, @floatFromInt(element_count)),
+            .cpu_ns = evaluateFit(model.cpu_execution, @floatFromInt(execution_units)),
             .gpu_ns = std.math.add(
                 u64,
-                evaluateFit(model.gpu_host_execution, @floatFromInt(element_count)),
+                evaluateFit(model.gpu_host_execution, @floatFromInt(execution_units)),
                 allocation,
             ) catch return error.CostOverflow,
             .transition_ns = input_uploads,
@@ -336,7 +344,16 @@ fn measureOperation(
     const metal_inputs = try allocator.alloc(Metal.Buffer, operation.inputs.len);
     for (host_inputs, metal_inputs) |input, *buffer| buffer.* = try metal_session.createBuffer(input, input.len);
     defer for (metal_inputs) |*buffer| buffer.deinit();
-    const output_length: usize = if (operation.kind == .reduce) 1 else size;
+    const dimensions = if (operation.kind == .matmul)
+        try Cpu.resolveMatmulDimensionsForLengths(operation, size, size)
+    else
+        null;
+    const output_length: usize = if (operation.kind == .reduce)
+        1
+    else if (dimensions) |resolved|
+        try resolved.outputElementCount()
+    else
+        size;
     var metal_output = try metal_session.createBuffer(null, output_length);
     defer metal_output.deinit();
     const symbol = try allocator.dupeZ(u8, task.name);
@@ -357,6 +374,10 @@ fn measureOperation(
                 .configuration = @tagName(configuration),
                 .input_count = operation.inputs.len,
                 .input_size = size,
+                .work_units = if (operation.kind == .matmul)
+                    Scheduler.operationWorkUnits(operation, @intCast(size))
+                else
+                    @intCast(size),
                 .repetition = repetition,
                 .order_index = order_index,
                 .is_warmup = is_warmup,
@@ -377,14 +398,23 @@ fn measureOperation(
                     );
                 },
                 .gpu_metal => {
-                    const timing = try metal_session.runBuffers(
-                        trial_allocator,
-                        symbol,
-                        metal_inputs,
-                        metal_output,
-                        size,
-                        operation.kind == .reduce,
-                    );
+                    const timing = if (dimensions) |resolved|
+                        try metal_session.runMatmulBuffers(
+                            symbol,
+                            metal_inputs[0],
+                            metal_inputs[1],
+                            metal_output,
+                            resolved,
+                        )
+                    else
+                        try metal_session.runBuffers(
+                            trial_allocator,
+                            symbol,
+                            metal_inputs,
+                            metal_output,
+                            size,
+                            operation.kind == .reduce,
+                        );
                     row.execution_ns = timing.host_ns;
                     row.gpu_device_ns = timing.gpu_ns;
                     if (!is_warmup) {
@@ -464,14 +494,15 @@ fn fitModels(allocator: std.mem.Allocator, graph: GraphIR.ProgramIR, rows: []con
             try models.append(allocator, .{
                 .task = task.name,
                 .opcode = @tagName(operation.opcode),
+                .execution_unit = if (operation.kind == .matmul) "estimated_operations" else "elements",
                 .cpu_execution = cpu,
                 .gpu_host_execution = gpu_host,
                 .gpu_device_execution = gpu_device,
                 .upload_per_byte = scaleXToBytes(upload),
                 .allocation_per_byte = scaleXToBytes(allocation),
                 .readback_per_byte = scaleXToBytes(readback),
-                .resident_crossover_elements = crossover(cpu, gpu_host),
-                .cold_crossover_elements = crossover(cpu, cold_gpu),
+                .resident_crossover_elements = crossoverElements(operation, cpu, gpu_host),
+                .cold_crossover_elements = crossoverElements(operation, cpu, cold_gpu),
             });
         }
     }
@@ -486,7 +517,7 @@ fn fit(rows: []const Row, task: []const u8, metric: Metric) LinearFit {
     var sum_xy: f64 = 0;
     for (rows) |row| {
         if (row.is_warmup or !std.mem.eql(u8, row.task, task) or !matchesMetric(row, metric)) continue;
-        const x: f64 = @floatFromInt(row.input_size);
+        const x: f64 = @floatFromInt(regressionUnits(row, metric));
         const y = metricValue(row, metric);
         count += 1;
         sum_x += x;
@@ -504,7 +535,7 @@ fn fit(rows: []const Row, task: []const u8, metric: Metric) LinearFit {
     var total: f64 = 0;
     for (rows) |row| {
         if (row.is_warmup or !std.mem.eql(u8, row.task, task) or !matchesMetric(row, metric)) continue;
-        const x: f64 = @floatFromInt(row.input_size);
+        const x: f64 = @floatFromInt(regressionUnits(row, metric));
         const y = metricValue(row, metric);
         const error_value = y - (intercept + slope * x);
         residual += error_value * error_value;
@@ -516,6 +547,13 @@ fn fit(rows: []const Row, task: []const u8, metric: Metric) LinearFit {
         .ns_per_unit = @max(0, slope),
         .sample_count = count,
         .r_squared = if (total == 0) 1 else 1 - residual / total,
+    };
+}
+
+fn regressionUnits(row: Row, metric: Metric) u64 {
+    return switch (metric) {
+        .cpu, .gpu_host, .gpu_device, .cold_gpu => if (row.work_units == 0) row.input_size else row.work_units,
+        .upload, .allocation, .readback => row.input_size,
     };
 }
 
@@ -551,17 +589,40 @@ fn crossover(cpu: LinearFit, gpu: LinearFit) ?u64 {
     return @intFromFloat(@ceil(value));
 }
 
+fn crossoverElements(operation: GraphIR.OperationIR, cpu: LinearFit, gpu: LinearFit) ?u64 {
+    const units = crossover(cpu, gpu) orelse return null;
+    if (operation.kind != .matmul) return units;
+    const products = units / 2 + units % 2;
+    const dimension = integerCubeRootCeil(products);
+    return dimension *| dimension;
+}
+
+fn integerCubeRootCeil(value: u64) u64 {
+    if (value <= 1) return value;
+    var low: u64 = 1;
+    var high: u64 = @min(value, 2_642_246); // ceil(cuberoot(maxInt(u64)))
+    while (low < high) {
+        const middle = low + (high - low) / 2;
+        const square = std.math.mul(u64, middle, middle) catch std.math.maxInt(u64);
+        const cube = std.math.mul(u64, square, middle) catch std.math.maxInt(u64);
+        const cube_at_least_value = cube >= value;
+        if (cube_at_least_value) high = middle else low = middle + 1;
+    }
+    return low;
+}
+
 fn writeCsv(allocator: std.mem.Allocator, io: std.Io, path: []const u8, rows: []const Row) !void {
     var output: std.Io.Writer.Allocating = .init(allocator);
     try output.writer.writeAll(
-        "task,opcode,configuration,input_count,input_size,repetition,order_index,is_warmup,execution_ns,gpu_device_ns,upload_ns,allocation_ns,readback_ns\n",
+        "task,opcode,configuration,input_count,input_size,work_units,repetition,order_index,is_warmup,execution_ns,gpu_device_ns,upload_ns,allocation_ns,readback_ns\n",
     );
-    for (rows) |row| try output.writer.print("{s},{s},{s},{d},{d},{d},{d},{s},{d},{d},{d},{d},{d}\n", .{
+    for (rows) |row| try output.writer.print("{s},{s},{s},{d},{d},{d},{d},{d},{s},{d},{d},{d},{d},{d}\n", .{
         row.task,
         row.opcode,
         row.configuration,
         row.input_count,
         row.input_size,
+        row.work_units,
         row.repetition,
         row.order_index,
         if (row.is_warmup) "true" else "false",
@@ -600,7 +661,7 @@ fn writeJson(
             .randomization = "CPU and GPU order randomized within each round",
             .gpu_execution = "resident input and output buffers",
             .transition_measurements = "separate shared-buffer upload, allocation, and readback samples",
-            .fit = "ordinary least squares y = intercept + slope * size",
+            .fit = "ordinary least squares; execution uses elements or estimated arithmetic operations, transfers use bytes",
         },
         .models = models,
         .raw_measurements = rows,
@@ -670,4 +731,21 @@ test "linear fitting recovers known coefficients and crossover" {
     try std.testing.expectApproxEqAbs(@as(f64, 10), cpu.ns_per_unit, 0.001);
     try std.testing.expectApproxEqAbs(@as(f64, 500), gpu.intercept_ns, 0.001);
     try std.testing.expectEqual(@as(?u64, 54), crossover(cpu, gpu));
+}
+
+test "matmul work crossover converts back to square matrix elements" {
+    const operation = GraphIR.OperationIR{
+        .kind = .matmul,
+        .opcode = .matmul,
+        .inputs = @constCast(&[_]GraphIR.BufferId{ 0, 1 }),
+        .output = 2,
+        .matmul_shape = .{
+            .rows = .{ .symbolic = "n" },
+            .inner = .{ .symbolic = "n" },
+            .columns = .{ .symbolic = "n" },
+        },
+    };
+    const cpu = LinearFit{ .intercept_ns = 0, .ns_per_unit = 2, .sample_count = 2, .r_squared = 1 };
+    const gpu = LinearFit{ .intercept_ns = 16, .ns_per_unit = 1, .sample_count = 2, .r_squared = 1 };
+    try std.testing.expectEqual(@as(?u64, 4), crossoverElements(operation, cpu, gpu));
 }

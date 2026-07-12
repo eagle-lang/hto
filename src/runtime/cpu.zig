@@ -32,6 +32,7 @@ pub const ExecuteError = error{
     UnsupportedSourceTask,
     MissingValue,
     MismatchedLengths,
+    UnresolvedShape,
     OutOfMemory,
 };
 
@@ -122,7 +123,56 @@ pub const Interpreter = struct {
                     else => return ExecuteError.UnsupportedType,
                 };
             },
+            .matmul => {
+                const dimensions = try resolveMatmulDimensions(operation, values);
+                const left = values[@intCast(operation.inputs[0])] orelse return ExecuteError.MissingValue;
+                values[@intCast(operation.output)] = switch (left) {
+                    .f32_array => .{ .f32_array = try self.matmulF32(operation, values, dimensions) },
+                    .i32_array => .{ .i32_array = try self.matmulI32(operation, values, dimensions) },
+                    .u32_array => .{ .u32_array = try self.matmulU32(operation, values, dimensions) },
+                    else => return ExecuteError.UnsupportedType,
+                };
+            },
         }
+    }
+
+    fn matmulF32(self: *Interpreter, operation: GraphIR.OperationIR, values: []?Value, dimensions: MatmulDimensions) ExecuteError![]f32 {
+        const left = try requireF32Array(values, operation.inputs[0]);
+        const right = try requireF32Array(values, operation.inputs[1]);
+        const output = try self.allocator.alloc(f32, try dimensions.outputElementCount());
+        for (0..dimensions.rows) |row| for (0..dimensions.columns) |column| {
+            var total: f32 = 0;
+            for (0..dimensions.inner) |inner|
+                total += left[row * dimensions.inner + inner] * right[inner * dimensions.columns + column];
+            output[row * dimensions.columns + column] = total;
+        };
+        return output;
+    }
+
+    fn matmulI32(self: *Interpreter, operation: GraphIR.OperationIR, values: []?Value, dimensions: MatmulDimensions) ExecuteError![]i32 {
+        const left = try requireI32Array(values, operation.inputs[0]);
+        const right = try requireI32Array(values, operation.inputs[1]);
+        const output = try self.allocator.alloc(i32, try dimensions.outputElementCount());
+        for (0..dimensions.rows) |row| for (0..dimensions.columns) |column| {
+            var total: i32 = 0;
+            for (0..dimensions.inner) |inner|
+                total +%= left[row * dimensions.inner + inner] *% right[inner * dimensions.columns + column];
+            output[row * dimensions.columns + column] = total;
+        };
+        return output;
+    }
+
+    fn matmulU32(self: *Interpreter, operation: GraphIR.OperationIR, values: []?Value, dimensions: MatmulDimensions) ExecuteError![]u32 {
+        const left = try requireU32Array(values, operation.inputs[0]);
+        const right = try requireU32Array(values, operation.inputs[1]);
+        const output = try self.allocator.alloc(u32, try dimensions.outputElementCount());
+        for (0..dimensions.rows) |row| for (0..dimensions.columns) |column| {
+            var total: u32 = 0;
+            for (0..dimensions.inner) |inner|
+                total +%= left[row * dimensions.inner + inner] *% right[inner * dimensions.columns + column];
+            output[row * dimensions.columns + column] = total;
+        };
+        return output;
     }
 
     fn mapF32(self: *Interpreter, operation: GraphIR.OperationIR, values: []?Value, first: []const f32) ExecuteError![]f32 {
@@ -138,7 +188,7 @@ pub const Interpreter = struct {
                 for (first, second, output) |left, right, *result|
                     result.* = if (operation.opcode == .add) left + right else left * right;
             },
-            .sum => return ExecuteError.UnsupportedType,
+            .sum, .matmul => return ExecuteError.UnsupportedType,
         }
         return output;
     }
@@ -156,7 +206,7 @@ pub const Interpreter = struct {
                 for (first, second, output) |left, right, *result|
                     result.* = if (operation.opcode == .add) left +% right else left *% right;
             },
-            .sum => return ExecuteError.UnsupportedType,
+            .sum, .matmul => return ExecuteError.UnsupportedType,
         }
         return output;
     }
@@ -174,11 +224,151 @@ pub const Interpreter = struct {
                 for (first, second, output) |left, right, *result|
                     result.* = if (operation.opcode == .add) left +% right else left *% right;
             },
-            .sum => return ExecuteError.UnsupportedType,
+            .sum, .matmul => return ExecuteError.UnsupportedType,
         }
         return output;
     }
 };
+
+pub const MatmulDimensions = struct {
+    rows: usize,
+    inner: usize,
+    columns: usize,
+
+    pub fn outputElementCount(self: MatmulDimensions) ExecuteError!usize {
+        return std.math.mul(usize, self.rows, self.columns) catch ExecuteError.MismatchedLengths;
+    }
+};
+
+/// Resolves compile-time constants and common symbolic square shapes against
+/// actual input lengths. Fully general symbolic rectangular shapes will later
+/// be supplied by explicit runtime dimension arguments.
+pub fn resolveMatmulDimensions(operation: GraphIR.OperationIR, values: []?Value) ExecuteError!MatmulDimensions {
+    const left = values[@intCast(operation.inputs[0])] orelse return ExecuteError.MissingValue;
+    const right = values[@intCast(operation.inputs[1])] orelse return ExecuteError.MissingValue;
+    const left_length = valueArrayLength(left) orelse return ExecuteError.UnsupportedType;
+    const right_length = valueArrayLength(right) orelse return ExecuteError.UnsupportedType;
+    return resolveMatmulDimensionsForLengths(operation, left_length, right_length);
+}
+
+pub fn resolveMatmulDimensionsForLengths(
+    operation: GraphIR.OperationIR,
+    left_length: usize,
+    right_length: usize,
+) ExecuteError!MatmulDimensions {
+    const shape = operation.matmul_shape orelse return ExecuteError.UnresolvedShape;
+
+    var rows = constantDimension(shape.rows);
+    var inner = constantDimension(shape.inner);
+    var columns = constantDimension(shape.columns);
+    var progress = true;
+    while (progress) {
+        progress = false;
+        progress = propagateEqualDimension(shape.rows, shape.inner, &rows, &inner) or progress;
+        progress = propagateEqualDimension(shape.rows, shape.columns, &rows, &columns) or progress;
+        progress = propagateEqualDimension(shape.inner, shape.columns, &inner, &columns) or progress;
+        progress = (try solveProduct(left_length, shape.rows, shape.inner, &rows, &inner)) or progress;
+        progress = (try solveProduct(right_length, shape.inner, shape.columns, &inner, &columns)) or progress;
+    }
+    const resolved = MatmulDimensions{
+        .rows = rows orelse return ExecuteError.UnresolvedShape,
+        .inner = inner orelse return ExecuteError.UnresolvedShape,
+        .columns = columns orelse return ExecuteError.UnresolvedShape,
+    };
+    const expected_left = std.math.mul(usize, resolved.rows, resolved.inner) catch return ExecuteError.MismatchedLengths;
+    const expected_right = std.math.mul(usize, resolved.inner, resolved.columns) catch return ExecuteError.MismatchedLengths;
+    if (expected_left != left_length or expected_right != right_length)
+        return ExecuteError.MismatchedLengths;
+    _ = try resolved.outputElementCount();
+    return resolved;
+}
+
+fn valueArrayLength(value: Value) ?usize {
+    return switch (value) {
+        .f32_array => |array| array.len,
+        .i32_array => |array| array.len,
+        .u32_array => |array| array.len,
+        else => null,
+    };
+}
+
+fn constantDimension(dimension: @import("../ast/ast.zig").Dimension) ?usize {
+    return switch (dimension) {
+        .constant => |value| std.math.cast(usize, value),
+        .symbolic => null,
+    };
+}
+
+fn propagateEqualDimension(
+    left_dimension: @import("../ast/ast.zig").Dimension,
+    right_dimension: @import("../ast/ast.zig").Dimension,
+    left: *?usize,
+    right: *?usize,
+) bool {
+    if (!dimensionsEqual(left_dimension, right_dimension)) return false;
+    if (left.* == null and right.* != null) {
+        left.* = right.*;
+        return true;
+    }
+    if (right.* == null and left.* != null) {
+        right.* = left.*;
+        return true;
+    }
+    return false;
+}
+
+fn solveProduct(
+    product: usize,
+    left_dimension: @import("../ast/ast.zig").Dimension,
+    right_dimension: @import("../ast/ast.zig").Dimension,
+    left: *?usize,
+    right: *?usize,
+) ExecuteError!bool {
+    if (left.* != null and right.* != null) {
+        const resolved_product = std.math.mul(usize, left.*.?, right.*.?) catch return ExecuteError.MismatchedLengths;
+        if (resolved_product != product)
+            return ExecuteError.MismatchedLengths;
+        return false;
+    }
+    if (left.*) |known| {
+        if (known == 0 or product % known != 0) return ExecuteError.MismatchedLengths;
+        right.* = product / known;
+        return true;
+    }
+    if (right.*) |known| {
+        if (known == 0 or product % known != 0) return ExecuteError.MismatchedLengths;
+        left.* = product / known;
+        return true;
+    }
+    if (dimensionsEqual(left_dimension, right_dimension)) {
+        const root = exactSquareRoot(product) orelse return ExecuteError.MismatchedLengths;
+        left.* = root;
+        right.* = root;
+        return true;
+    }
+    return false;
+}
+
+fn dimensionsEqual(left: @import("../ast/ast.zig").Dimension, right: @import("../ast/ast.zig").Dimension) bool {
+    return switch (left) {
+        .constant => |value| switch (right) {
+            .constant => |other| value == other,
+            else => false,
+        },
+        .symbolic => |value| switch (right) {
+            .symbolic => |other| std.mem.eql(u8, value, other),
+            else => false,
+        },
+    };
+}
+
+fn exactSquareRoot(value: usize) ?usize {
+    if (value == 0) return null;
+    var root: usize = @intFromFloat(@sqrt(@as(f64, @floatFromInt(value))));
+    while (root > value / root) root -= 1;
+    while (root + 1 <= value / (root + 1)) root += 1;
+    return if (root * root == value) root else null;
+}
 
 fn stableSum(input: []const f32) f32 {
     var total: f64 = 0;
@@ -431,4 +621,28 @@ test "CPU backend preserves typed i32 shapes and wrapping arithmetic" {
     var interpreter = Interpreter.init(allocator);
     const result = try interpreter.execute(graph, &inputs);
     try testing.expectEqualSlices(i32, &.{ -2147483648, 5, -12 }, result.value.i32_array);
+}
+
+test "CPU backend executes symbolic square matrix multiplication" {
+    const Lexer = @import("../lexer/lexer.zig").Lexer;
+    const Parser = @import("../parser/parser.zig").Parser;
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const source =
+        "task multiply(a: matrix<f32>[n,n], b: matrix<f32>[n,n]) -> out: matrix<f32>[n,n] { matmul(a,b) -> out; } " ++
+        "task save(value: matrix<f32>[n,n]) {} pipeline p { multiply -> save }";
+    const lexer = try Lexer.init(allocator, source);
+    const parser = try Parser.init(allocator, lexer);
+    const program = try parser.parse();
+    var builder = GraphIR.Builder.init(allocator);
+    const graph = try builder.lowerProgram(program);
+    const inputs = [_]Input{
+        try parseInputForGraph(allocator, graph, "a=1,2,3,4"),
+        try parseInputForGraph(allocator, graph, "b=5,6,7,8"),
+    };
+    var interpreter = Interpreter.init(allocator);
+    const result = try interpreter.execute(graph, &inputs);
+    try testing.expectEqualSlices(f32, &.{ 19, 22, 43, 50 }, result.value.f32_array);
 }

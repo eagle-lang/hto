@@ -14,6 +14,7 @@ pub fn render(program: KernelIR.Program, writer: *std.Io.Writer) !void {
         switch (kernel.kind) {
             .map => try renderMap(kernel, writer),
             .reduce => try renderReduction(kernel, writer),
+            .matmul => try renderMatmul(kernel, writer),
         }
         try writer.writeAll("\n");
     }
@@ -38,8 +39,51 @@ fn renderMap(kernel: KernelIR.Kernel, writer: *std.Io.Writer) !void {
         .add => try writer.print("{s}[index] + {s}[index]", .{ kernel.inputs[0].name, kernel.inputs[1].name }),
         .multiply => try writer.print("{s}[index] * {s}[index]", .{ kernel.inputs[0].name, kernel.inputs[1].name }),
         .sum => return error.InvalidMetalKernel,
+        .matmul => return error.InvalidMetalKernel,
     }
     try writer.writeAll(";\n}\n");
+}
+
+fn renderMatmul(kernel: KernelIR.Kernel, writer: *std.Io.Writer) !void {
+    if (kernel.opcode != .matmul or kernel.inputs.len != 2 or
+        kernel.inputs[0].type.container != .matrix or kernel.inputs[1].type.container != .matrix or
+        kernel.output.type.container != .matrix or
+        kernel.inputs[0].type.scalar != kernel.inputs[1].type.scalar or
+        kernel.inputs[0].type.scalar != kernel.output.type.scalar)
+        return error.InvalidMetalKernel;
+    const type_name = try metalScalarName(kernel.output.type.scalar);
+    try writer.print(
+        \\kernel void {s}(
+        \\    device const {s}* {s} [[buffer(0)]],
+        \\    device const {s}* {s} [[buffer(1)]],
+        \\    device {s}* {s} [[buffer(2)]],
+        \\    constant ulong& rows [[buffer(3)]],
+        \\    constant ulong& inner [[buffer(4)]],
+        \\    constant ulong& columns [[buffer(5)]],
+        \\    uint2 position [[thread_position_in_grid]]) {{
+        \\    const ulong column = position.x;
+        \\    const ulong row = position.y;
+        \\    if (row >= rows || column >= columns) return;
+        \\    {s} total = 0;
+        \\    for (ulong k = 0; k < inner; ++k) {{
+        \\        total += {s}[row * inner + k] * {s}[k * columns + column];
+        \\    }}
+        \\    {s}[row * columns + column] = total;
+        \\}}
+        \\
+    , .{
+        kernel.name,
+        type_name,
+        kernel.inputs[0].name,
+        type_name,
+        kernel.inputs[1].name,
+        type_name,
+        kernel.output.name,
+        type_name,
+        kernel.inputs[0].name,
+        kernel.inputs[1].name,
+        kernel.output.name,
+    });
 }
 
 fn renderReduction(kernel: KernelIR.Kernel, writer: *std.Io.Writer) !void {
@@ -166,4 +210,25 @@ test "Metal integer reduction uses a wide accumulator before truncation" {
     try testing.expect(std.mem.indexOf(u8, source, "threadgroup long partial_sums[256]") != null);
     try testing.expect(std.mem.indexOf(u8, source, "local_sum += long(values[i])") != null);
     try testing.expect(std.mem.indexOf(u8, source, "total[0] = int(partial_sums[0])") != null);
+}
+
+test "Metal backend emits two-dimensional matrix multiplication" {
+    const inputs = [_]KernelIR.Parameter{
+        .{ .name = "a", .type = .{ .scalar = .f32, .container = .matrix }, .shape = .{ .matrix = .{ .rows = .{ .constant = 2 }, .columns = .{ .constant = 3 } } } },
+        .{ .name = "b", .type = .{ .scalar = .f32, .container = .matrix }, .shape = .{ .matrix = .{ .rows = .{ .constant = 3 }, .columns = .{ .constant = 4 } } } },
+    };
+    const kernels = [_]KernelIR.Kernel{.{
+        .name = "multiply",
+        .kind = .matmul,
+        .opcode = .matmul,
+        .inputs = &inputs,
+        .output = .{ .name = "out", .type = .{ .scalar = .f32, .container = .matrix }, .shape = .{ .matrix = .{ .rows = .{ .constant = 2 }, .columns = .{ .constant = 4 } } } },
+    }};
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    try render(.{ .kernels = &kernels }, &output.writer);
+    const source = output.written();
+    try testing.expect(std.mem.indexOf(u8, source, "uint2 position [[thread_position_in_grid]]") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "row * inner + k") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "k * columns + column") != null);
 }

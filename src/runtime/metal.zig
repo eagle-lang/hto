@@ -33,6 +33,18 @@ extern fn hto_metal_run_buffers(
     gpu_ns: *u64,
     error_message: *[*c]u8,
 ) c_int;
+extern fn hto_metal_run_matmul_buffers(
+    session: ?*anyopaque,
+    kernel_name: [*:0]const u8,
+    left: ?*anyopaque,
+    right: ?*anyopaque,
+    output: ?*anyopaque,
+    rows: usize,
+    inner: usize,
+    columns: usize,
+    gpu_ns: *u64,
+    error_message: *[*c]u8,
+) c_int;
 extern fn hto_metal_error_free(message: [*c]u8) void;
 
 pub const TaskTiming = struct {
@@ -54,6 +66,11 @@ pub const KernelExecution = struct {
     gpu_ns: u64,
 };
 
+pub const Timing = struct {
+    host_ns: u64,
+    gpu_ns: u64,
+};
+
 pub const Error = error{
     MetalUnavailable,
     ShaderCompilationFailed,
@@ -66,6 +83,8 @@ pub const Error = error{
     UnsupportedSourceTask,
     UnsupportedType,
     MismatchedLengths,
+    UnresolvedShape,
+    InvalidInput,
     BufferAllocationFailed,
     BufferReadFailed,
     OutOfMemory,
@@ -202,7 +221,7 @@ pub const Session = struct {
         output: Buffer,
         length: usize,
         reduction: bool,
-    ) Error!struct { host_ns: u64, gpu_ns: u64 } {
+    ) Error!Timing {
         const handles = try allocator.alloc(?*anyopaque, inputs.len);
         for (inputs, handles) |input, *handle| {
             if (input.element_count < length) return Error.MismatchedLengths;
@@ -228,6 +247,43 @@ pub const Session = struct {
         const host_ns: u64 = @intCast(host_start.untilNow(self.io).raw.nanoseconds);
         if (status != 0) {
             logMetalError("Metal kernel execution failed", error_message);
+            return Error.ExecutionFailed;
+        }
+        return .{ .host_ns = host_ns, .gpu_ns = gpu_ns };
+    }
+
+    pub fn runMatmulBuffers(
+        self: *Session,
+        symbol: [:0]const u8,
+        left: Buffer,
+        right: Buffer,
+        output: Buffer,
+        dimensions: Cpu.MatmulDimensions,
+    ) Error!Timing {
+        if (left.scalar != right.scalar or left.scalar != output.scalar) return Error.UnsupportedType;
+        const left_count = std.math.mul(usize, dimensions.rows, dimensions.inner) catch return Error.MismatchedLengths;
+        const right_count = std.math.mul(usize, dimensions.inner, dimensions.columns) catch return Error.MismatchedLengths;
+        const output_count = try dimensions.outputElementCount();
+        if (left.element_count != left_count or right.element_count != right_count or output.element_count != output_count)
+            return Error.MismatchedLengths;
+        var gpu_ns: u64 = 0;
+        var error_message: [*c]u8 = null;
+        const host_start = std.Io.Clock.Timestamp.now(self.io, .awake);
+        const status = hto_metal_run_matmul_buffers(
+            self.handle,
+            symbol.ptr,
+            left.handle,
+            right.handle,
+            output.handle,
+            dimensions.rows,
+            dimensions.inner,
+            dimensions.columns,
+            &gpu_ns,
+            &error_message,
+        );
+        const host_ns: u64 = @intCast(host_start.untilNow(self.io).raw.nanoseconds);
+        if (status != 0) {
+            logMetalError("Metal matrix multiplication failed", error_message);
             return Error.ExecutionFailed;
         }
         return .{ .host_ns = host_ns, .gpu_ns = gpu_ns };
@@ -305,23 +361,35 @@ pub const Session = struct {
         for (operation.inputs[1..], input_buffers[1..]) |buffer_id, *buffer| {
             const input = values[@intCast(buffer_id)] orelse return Error.MissingValue;
             const input_length = valueArrayLength(input) orelse return Error.UnsupportedType;
-            if (input_length != first_length) return Error.MismatchedLengths;
+            if (operation.kind != .matmul and input_length != first_length) return Error.MismatchedLengths;
             buffer.* = try self.createValueBuffer(input);
             if (buffer.scalar != input_buffers[0].scalar) return Error.UnsupportedType;
             initialized += 1;
         }
         defer for (input_buffers) |*buffer| buffer.deinit();
-        const output_length: usize = if (operation.kind == .reduce) 1 else first_length;
+        const dimensions = if (operation.kind == .matmul)
+            try Cpu.resolveMatmulDimensions(operation, values)
+        else
+            null;
+        const output_length: usize = if (operation.kind == .reduce)
+            1
+        else if (dimensions) |resolved|
+            try resolved.outputElementCount()
+        else
+            first_length;
         var output_buffer = try self.createTypedBuffer(input_buffers[0].scalar, output_length);
         defer output_buffer.deinit();
-        const timing = try self.runBuffers(
-            allocator,
-            symbol,
-            input_buffers,
-            output_buffer,
-            first_length,
-            operation.kind == .reduce,
-        );
+        const timing = if (dimensions) |resolved|
+            try self.runMatmulBuffers(symbol, input_buffers[0], input_buffers[1], output_buffer, resolved)
+        else
+            try self.runBuffers(
+                allocator,
+                symbol,
+                input_buffers,
+                output_buffer,
+                first_length,
+                operation.kind == .reduce,
+            );
         const output = try self.readValue(allocator, output_buffer, operation.kind == .reduce);
         return .{
             .value = output,

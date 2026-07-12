@@ -31,6 +31,8 @@ pub const Error = error{
     UnsupportedType,
     UnsupportedSourceTask,
     MismatchedLengths,
+    UnresolvedShape,
+    InvalidInput,
     ResultTypeMismatch,
     OutOfMemory,
 };
@@ -44,6 +46,9 @@ const ReduceI32Fn = *const fn ([*]const i32, *i32, u64) callconv(.c) void;
 const Map1U32Fn = *const fn ([*]const u32, [*]u32, u64) callconv(.c) void;
 const Map2U32Fn = *const fn ([*]const u32, [*]const u32, [*]u32, u64) callconv(.c) void;
 const ReduceU32Fn = *const fn ([*]const u32, *u32, u64) callconv(.c) void;
+const MatmulF32Fn = *const fn ([*]const f32, [*]const f32, [*]f32, u64, u64, u64) callconv(.c) void;
+const MatmulI32Fn = *const fn ([*]const i32, [*]const i32, [*]i32, u64, u64, u64) callconv(.c) void;
+const MatmulU32Fn = *const fn ([*]const u32, [*]const u32, [*]u32, u64, u64, u64) callconv(.c) void;
 
 /// A reusable loaded library. Benchmarks keep one session alive across warm-up
 /// and measured trials so dynamic loading never contaminates kernel samples.
@@ -191,7 +196,44 @@ fn executeOperation(
                 else => return Error.UnsupportedType,
             };
         },
+        .matmul => {
+            const dimensions = try Cpu.resolveMatmulDimensions(operation, values);
+            const left = values[@intCast(operation.inputs[0])] orelse return Error.MissingValue;
+            values[@intCast(operation.output)] = switch (left) {
+                .f32_array => .{ .f32_array = try executeMatmulF32(allocator, library, symbol, operation, values, dimensions) },
+                .i32_array => .{ .i32_array = try executeMatmulI32(allocator, library, symbol, operation, values, dimensions) },
+                .u32_array => .{ .u32_array = try executeMatmulU32(allocator, library, symbol, operation, values, dimensions) },
+                else => return Error.UnsupportedType,
+            };
+        },
     }
+}
+
+fn executeMatmulF32(allocator: std.mem.Allocator, library: *std.DynLib, symbol: [:0]const u8, operation: GraphIR.OperationIR, values: []?Cpu.Value, dimensions: Cpu.MatmulDimensions) Error![]f32 {
+    const left = try requireF32Array(values, operation.inputs[0]);
+    const right = try requireF32Array(values, operation.inputs[1]);
+    const output = try allocator.alloc(f32, try dimensions.outputElementCount());
+    const function = library.lookup(MatmulF32Fn, symbol) orelse return Error.MissingSymbol;
+    function(left.ptr, right.ptr, output.ptr, dimensions.rows, dimensions.inner, dimensions.columns);
+    return output;
+}
+
+fn executeMatmulI32(allocator: std.mem.Allocator, library: *std.DynLib, symbol: [:0]const u8, operation: GraphIR.OperationIR, values: []?Cpu.Value, dimensions: Cpu.MatmulDimensions) Error![]i32 {
+    const left = try requireI32Array(values, operation.inputs[0]);
+    const right = try requireI32Array(values, operation.inputs[1]);
+    const output = try allocator.alloc(i32, try dimensions.outputElementCount());
+    const function = library.lookup(MatmulI32Fn, symbol) orelse return Error.MissingSymbol;
+    function(left.ptr, right.ptr, output.ptr, dimensions.rows, dimensions.inner, dimensions.columns);
+    return output;
+}
+
+fn executeMatmulU32(allocator: std.mem.Allocator, library: *std.DynLib, symbol: [:0]const u8, operation: GraphIR.OperationIR, values: []?Cpu.Value, dimensions: Cpu.MatmulDimensions) Error![]u32 {
+    const left = try requireU32Array(values, operation.inputs[0]);
+    const right = try requireU32Array(values, operation.inputs[1]);
+    const output = try allocator.alloc(u32, try dimensions.outputElementCount());
+    const function = library.lookup(MatmulU32Fn, symbol) orelse return Error.MissingSymbol;
+    function(left.ptr, right.ptr, output.ptr, dimensions.rows, dimensions.inner, dimensions.columns);
+    return output;
 }
 
 fn executeMapF32(allocator: std.mem.Allocator, library: *std.DynLib, symbol: [:0]const u8, operation: GraphIR.OperationIR, values: []?Cpu.Value, first: []const f32) Error![]f32 {

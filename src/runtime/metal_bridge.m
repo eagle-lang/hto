@@ -205,6 +205,74 @@ int hto_metal_run_buffers(
     }
 }
 
+int hto_metal_run_matmul_buffers(
+    void *opaque_session,
+    const char *kernel_name,
+    void *opaque_left,
+    void *opaque_right,
+    void *opaque_output,
+    size_t rows,
+    size_t inner,
+    size_t columns,
+    uint64_t *gpu_ns,
+    char **error_message
+) {
+    @autoreleasepool {
+        HTOMetalSession *session = (__bridge HTOMetalSession *)opaque_session;
+        id<MTLBuffer> left = (__bridge id<MTLBuffer>)opaque_left;
+        id<MTLBuffer> right = (__bridge id<MTLBuffer>)opaque_right;
+        id<MTLBuffer> output = (__bridge id<MTLBuffer>)opaque_output;
+        if (session == nil || left == nil || right == nil || output == nil ||
+            rows == 0 || inner == 0 || columns == 0) {
+            set_error(error_message, @"invalid Metal matrix multiplication request");
+            return 1;
+        }
+        if (rows * inner * sizeof(float) > left.length ||
+            inner * columns * sizeof(float) > right.length ||
+            rows * columns * sizeof(float) > output.length) {
+            set_error(error_message, @"matrix dimensions exceed Metal buffer lengths");
+            return 2;
+        }
+
+        NSString *name = [NSString stringWithUTF8String:kernel_name];
+        id<MTLComputePipelineState> pipeline = get_pipeline(session, name, error_message);
+        if (pipeline == nil) return 3;
+        id<MTLCommandBuffer> command_buffer = [session.queue commandBuffer];
+        id<MTLComputeCommandEncoder> encoder = [command_buffer computeCommandEncoder];
+        if (command_buffer == nil || encoder == nil) {
+            set_error(error_message, @"failed to create Metal matrix command encoder");
+            return 4;
+        }
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:left offset:0 atIndex:0];
+        [encoder setBuffer:right offset:0 atIndex:1];
+        [encoder setBuffer:output offset:0 atIndex:2];
+        unsigned long m = (unsigned long)rows;
+        unsigned long k = (unsigned long)inner;
+        unsigned long n = (unsigned long)columns;
+        [encoder setBytes:&m length:sizeof(m) atIndex:3];
+        [encoder setBytes:&k length:sizeof(k) atIndex:4];
+        [encoder setBytes:&n length:sizeof(n) atIndex:5];
+
+        NSUInteger group_width = MIN((NSUInteger)16, columns);
+        NSUInteger max_height = MAX((NSUInteger)1, pipeline.maxTotalThreadsPerThreadgroup / group_width);
+        NSUInteger group_height = MIN(MIN((NSUInteger)16, rows), max_height);
+        [encoder dispatchThreads:MTLSizeMake(columns, rows, 1)
+           threadsPerThreadgroup:MTLSizeMake(group_width, group_height, 1)];
+        [encoder endEncoding];
+        [command_buffer commit];
+        [command_buffer waitUntilCompleted];
+        if (command_buffer.status == MTLCommandBufferStatusError) {
+            set_error(error_message, command_buffer.error.localizedDescription ?: @"Metal matrix command failed");
+            return 5;
+        }
+        if (gpu_ns != NULL && command_buffer.GPUEndTime >= command_buffer.GPUStartTime) {
+            *gpu_ns = (uint64_t)((command_buffer.GPUEndTime - command_buffer.GPUStartTime) * 1e9);
+        }
+        return 0;
+    }
+}
+
 void hto_metal_error_free(char *message) {
     free(message);
 }

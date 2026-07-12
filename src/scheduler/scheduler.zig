@@ -68,13 +68,8 @@ pub fn estimateCosts(
     if (model.transition_bytes_per_ns <= 0) return error.InvalidCostModel;
     const costs = try allocator.alloc(TaskCost, graph.tasks.len);
     for (graph.tasks, costs) |task, *cost| {
-        var operation_weight: u64 = 0;
-        for (task.operations) |operation| operation_weight += switch (operation.opcode) {
-            .identity => 1,
-            .square, .add, .multiply => 2,
-            .sum => 1,
-        };
-        const operations = element_count *| operation_weight;
+        var operations: u64 = 0;
+        for (task.operations) |operation| operations +|= operationWorkUnits(operation, element_count);
         const bytes = element_count *| 4 *| @as(u64, @intCast(task.inputs.len + @intFromBool(task.output != null)));
         cost.* = .{
             .task_id = task.id,
@@ -89,6 +84,56 @@ pub fn estimateCosts(
         };
     }
     return costs;
+}
+
+pub fn operationWorkUnits(operation: GraphIR.OperationIR, element_count: u64) u64 {
+    return switch (operation.opcode) {
+        .identity, .sum => element_count,
+        .square, .add, .multiply => element_count *| 2,
+        .matmul => estimateMatmulOperations(operation, element_count),
+    };
+}
+
+fn estimateMatmulOperations(operation: GraphIR.OperationIR, element_count: u64) u64 {
+    const shape = operation.matmul_shape orelse return element_count *| 2;
+    const rows = constantValue(shape.rows);
+    const inner = constantValue(shape.inner);
+    const columns = constantValue(shape.columns);
+    if (rows != null and inner != null and columns != null)
+        return rows.? *| inner.? *| columns.? *| 2;
+    if (dimensionEql(shape.rows, shape.inner) and dimensionEql(shape.inner, shape.columns)) {
+        const dimension = integerSquareRoot(element_count);
+        if (dimension *| dimension == element_count) return dimension *| dimension *| dimension *| 2;
+    }
+    return element_count *| 2;
+}
+
+fn constantValue(dimension: Ast.Dimension) ?u64 {
+    return switch (dimension) {
+        .constant => |value| value,
+        .symbolic => null,
+    };
+}
+
+fn dimensionEql(left: Ast.Dimension, right: Ast.Dimension) bool {
+    return switch (left) {
+        .constant => |value| switch (right) {
+            .constant => |other| value == other,
+            else => false,
+        },
+        .symbolic => |value| switch (right) {
+            .symbolic => |other| std.mem.eql(u8, value, other),
+            else => false,
+        },
+    };
+}
+
+fn integerSquareRoot(value: u64) u64 {
+    if (value == 0) return 0;
+    var root: u64 = @intFromFloat(@sqrt(@as(f64, @floatFromInt(value))));
+    while (root > value / root) root -= 1;
+    while (root + 1 <= value / (root + 1)) root += 1;
+    return root;
 }
 
 fn estimateNanoseconds(value: f64) u64 {
@@ -333,4 +378,36 @@ test "calibrated threshold and directional transitions affect placement" {
     try testing.expectEqual(Device.gpu, plan.assignments[0].device);
     try testing.expectEqual(Device.gpu, plan.assignments[1].device);
     try testing.expectEqual(@as(u64, 0), plan.assignments[1].estimated_transition_ns);
+}
+
+test "analytical cost model counts matrix multiply work as two MNK operations" {
+    const inputs = @constCast(&[_]GraphIR.BufferId{ 0, 1 });
+    const operations = @constCast(&[_]GraphIR.OperationIR{.{
+        .kind = .matmul,
+        .opcode = .matmul,
+        .inputs = inputs,
+        .output = 2,
+        .matmul_shape = .{
+            .rows = .{ .constant = 4 },
+            .inner = .{ .constant = 8 },
+            .columns = .{ .constant = 2 },
+        },
+    }});
+    const tasks = [_]GraphIR.TaskIR{.{
+        .id = 0,
+        .name = "multiply",
+        .placement = .automatic,
+        .inputs = inputs,
+        .output = 2,
+        .operations = operations,
+    }};
+    const graph = GraphIR.ProgramIR{ .tasks = @constCast(&tasks), .buffers = &.{}, .pipelines = &.{} };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const costs = try estimateCosts(arena.allocator(), graph, 32, .{
+        .cpu_ns_per_operation = 1,
+        .gpu_ns_per_operation = 1,
+        .gpu_launch_ns = 0,
+    });
+    try testing.expectEqual(@as(u64, 128), costs[0].cpu_ns);
 }
