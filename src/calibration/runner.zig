@@ -3,6 +3,7 @@ const GraphIR = @import("../ir/tir.zig");
 const Cpu = @import("../runtime/cpu.zig");
 const Llvm = @import("../runtime/llvm.zig");
 const Metal = @import("../runtime/metal.zig");
+const Scheduler = @import("../scheduler/scheduler.zig");
 const Statistics = @import("../benchmark/statistics.zig");
 
 pub const Options = struct {
@@ -58,6 +59,19 @@ pub const Result = struct {
     csv_path: []const u8,
     json_path: []const u8,
     models: []const OperationModel,
+};
+
+const CalibrationDocument = struct {
+    schema_version: u32,
+    experiment: []const u8,
+    source_path: []const u8,
+    models: []OperationModel,
+};
+
+pub const LoadedModels = struct {
+    source_path: []const u8,
+    models: []const OperationModel,
+    sha256: [64]u8,
 };
 
 const default_sizes = [_]usize{ 1_024, 4_096, 16_384, 65_536, 262_144, 1_048_576 };
@@ -154,6 +168,149 @@ pub fn run(
         models,
     );
     return .{ .csv_path = csv_path, .json_path = json_path, .models = models };
+}
+
+pub fn loadModels(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+) !LoadedModels {
+    const contents = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
+    const document = try std.json.parseFromSliceLeaky(
+        CalibrationDocument,
+        allocator,
+        contents,
+        .{ .ignore_unknown_fields = true },
+    );
+    if (document.schema_version != 1 or
+        !std.mem.eql(u8, document.experiment, "hardware_calibration") or
+        document.models.len == 0) return error.InvalidCalibrationFile;
+    for (document.models) |model| {
+        if (model.task.len == 0 or model.opcode.len == 0 or
+            model.cpu_execution.sample_count < 2 or model.gpu_host_execution.sample_count < 2)
+            return error.InvalidCalibrationFile;
+    }
+    return .{
+        .source_path = document.source_path,
+        .models = document.models,
+        .sha256 = sha256(contents),
+    };
+}
+
+/// Converts fitted calibration equations into the scheduler's concrete cost
+/// table for one held-out input size. The scheduler itself remains independent
+/// of JSON and calibration-file ownership.
+pub fn calibratedTaskCosts(
+    allocator: std.mem.Allocator,
+    graph: GraphIR.ProgramIR,
+    element_count: usize,
+    models: []const OperationModel,
+) ![]Scheduler.TaskCost {
+    const costs = try allocator.alloc(Scheduler.TaskCost, graph.tasks.len);
+    const upload_fit = averageTransferFit(models, .upload);
+    const readback_fit = averageTransferFit(models, .readback);
+    const element_bytes = std.math.mul(u64, @intCast(element_count), @sizeOf(f32)) catch
+        return error.CostOverflow;
+    for (graph.tasks, costs) |task, *cost| {
+        if (task.operations.len == 0) {
+            const input_bytes = if (task.inputs.len == 0)
+                0
+            else
+                bufferByteCount(graph, task.inputs[0], element_count);
+            const readback = evaluateFit(readback_fit, @floatFromInt(input_bytes));
+            cost.* = .{
+                .task_id = task.id,
+                .element_count = element_count,
+                .cpu_ns = 0,
+                .gpu_ns = 0,
+                .gpu_to_cpu_ns = readback,
+                .final_readback_ns = readback,
+                .calibrated = true,
+            };
+            continue;
+        }
+        const operation = task.operations[0];
+        const model = findModel(models, task.name, @tagName(operation.opcode)) orelse
+            return error.MissingCalibrationModel;
+        const output_bytes: u64 = if (operation.kind == .reduce) @sizeOf(f32) else element_bytes;
+        const upload_one = evaluateFit(upload_fit, @floatFromInt(element_bytes));
+        const input_uploads = std.math.mul(u64, upload_one, @intCast(operation.inputs.len)) catch
+            return error.CostOverflow;
+        const allocation = evaluateFit(model.allocation_per_byte, @floatFromInt(output_bytes));
+        cost.* = .{
+            .task_id = task.id,
+            .element_count = element_count,
+            .cpu_ns = evaluateFit(model.cpu_execution, @floatFromInt(element_count)),
+            .gpu_ns = std.math.add(
+                u64,
+                evaluateFit(model.gpu_host_execution, @floatFromInt(element_count)),
+                allocation,
+            ) catch return error.CostOverflow,
+            .transition_ns = input_uploads,
+            .cpu_to_gpu_ns = input_uploads,
+            .gpu_to_cpu_ns = evaluateFit(readback_fit, @floatFromInt(element_bytes)),
+            .final_readback_ns = evaluateFit(model.readback_per_byte, @floatFromInt(output_bytes)),
+            .calibrated = true,
+            .resident_gpu_threshold_elements = model.resident_crossover_elements,
+            .cold_gpu_threshold_elements = model.cold_crossover_elements,
+        };
+    }
+    return costs;
+}
+
+fn bufferByteCount(graph: GraphIR.ProgramIR, buffer_id: GraphIR.BufferId, element_count: usize) u64 {
+    return switch (graph.bufferById(buffer_id).type_expr) {
+        .scalar => @sizeOf(f32),
+        .array, .matrix => std.math.mul(u64, @intCast(element_count), @sizeOf(f32)) catch
+            std.math.maxInt(u64),
+    };
+}
+
+const TransferMetric = enum { upload, readback };
+
+fn averageTransferFit(models: []const OperationModel, metric: TransferMetric) LinearFit {
+    var count: usize = 0;
+    var intercept: f64 = 0;
+    var slope: f64 = 0;
+    for (models) |model| {
+        // Map outputs scale with input size and therefore provide the cleanest
+        // readback bandwidth fit. Fall back to all models for reduction-only
+        // calibration files.
+        if (metric == .readback and std.mem.eql(u8, model.opcode, "sum")) continue;
+        const value = if (metric == .upload) model.upload_per_byte else model.readback_per_byte;
+        intercept += value.intercept_ns;
+        slope += value.ns_per_unit;
+        count += 1;
+    }
+    if (count == 0) {
+        for (models) |model| {
+            const value = if (metric == .upload) model.upload_per_byte else model.readback_per_byte;
+            intercept += value.intercept_ns;
+            slope += value.ns_per_unit;
+            count += 1;
+        }
+    }
+    const divisor: f64 = @floatFromInt(count);
+    return .{
+        .intercept_ns = intercept / divisor,
+        .ns_per_unit = slope / divisor,
+        .sample_count = count,
+        .r_squared = 0,
+    };
+}
+
+fn findModel(models: []const OperationModel, task: []const u8, opcode: []const u8) ?OperationModel {
+    for (models) |model| {
+        if (std.mem.eql(u8, model.task, task) and std.mem.eql(u8, model.opcode, opcode)) return model;
+    }
+    return null;
+}
+
+fn evaluateFit(value: LinearFit, units: f64) u64 {
+    const estimate = value.intercept_ns + value.ns_per_unit * units;
+    if (!std.math.isFinite(estimate) or estimate <= 0) return 0;
+    if (estimate >= @as(f64, @floatFromInt(std.math.maxInt(u64)))) return std.math.maxInt(u64);
+    return @intFromFloat(@ceil(estimate));
 }
 
 fn measureOperation(
@@ -477,6 +634,12 @@ fn parseUnsigned(comptime T: type, value: []const u8) !T {
 
 fn elapsed(start: std.Io.Clock.Timestamp, io: std.Io) u64 {
     return @intCast(start.untilNow(io).raw.nanoseconds);
+}
+
+fn sha256(contents: []const u8) [64]u8 {
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(contents, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
 }
 
 test "calibration options parse an explicit size training set" {
