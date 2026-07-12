@@ -64,6 +64,8 @@ pub const Lexer = struct {
                 '{' => try self._add_token(.LeftBrace, "{"),
                 '<' => try self._add_token(.LeftAngleBracket, "<"),
                 '>' => try self._add_token(.RightAngleBracket, ">"),
+                ']' => try self._add_token(.RightSquareBracket, "]"),
+                '[' => try self._add_token(.LeftSquareBracket, "["),
                 ':' => try self._add_token(.Colon, ":"),
                 ',' => try self._add_token(.Comma, ","),
                 ';' => try self._add_token(.Semicolon, ";"),
@@ -79,7 +81,8 @@ pub const Lexer = struct {
                 },
                 '0'...'9' => {
                     const digits = self._scan_digits();
-                    try self._add_scanned_token(.Number, digits);
+                    try self._add_scanned_token(.IntegerLiteral, digits);
+                    continue;
                 },
                 'a'...'z', 'A'...'Z', '_', '@' => {
                     const raw = self._scan_letters();
@@ -201,7 +204,7 @@ test "Lexer - It initializes correctly" {
 test "Lexer - scans successfully and escapes whitespace" {
     const source =
         \\ task stencil(image: matrix<f32>) {
-        \\  map(image) using identity -> output
+        \\  map identity(image) -> output
         \\}
     ;
     const lex = try Lexer.init(std.testing.allocator_instance.allocator(), source);
@@ -229,31 +232,36 @@ test "Lexer - scans punctuation and EOF token" {
     lex.close();
 }
 
-test "Lexer - scans keywords, type names, and device directives" {
-    const source = "task pipeline matrix array string f32 f64 u8 u32 u64 number @gpu @cpu @auto map reduce using return";
+test "Lexer - scans keywords, portable scalar names, and device directives" {
+    const source = "task pipeline matrix array string bool i8 i16 i32 i64 u8 u16 u32 u64 f16 f32 f64 @gpu @cpu @auto map reduce return";
     const lex = try Lexer.init(std.testing.allocator_instance.allocator(), source);
     const output = try lex.scan();
 
-    try testing.expectEqual(@as(usize, 19), output.items.len);
+    try testing.expectEqual(@as(usize, 24), output.items.len);
     try expectToken(output.items[0], .Task, "task");
     try expectToken(output.items[1], .Pipeline, "pipeline");
     try expectToken(output.items[2], .Matrix, "matrix");
     try expectToken(output.items[3], .Array, "array");
     try expectToken(output.items[4], .String, "string");
-    try expectToken(output.items[5], .{ .F32 = 0 }, "f32");
-    try expectToken(output.items[6], .{ .F64 = 0 }, "f64");
-    try expectToken(output.items[7], .{ .U8 = 0 }, "u8");
-    try expectToken(output.items[8], .{ .U32 = 0 }, "u32");
-    try expectToken(output.items[9], .{ .U64 = 0 }, "u64");
-    try expectToken(output.items[10], .Number, "number");
-    try expectToken(output.items[11], .OnGPU, "@gpu");
-    try expectToken(output.items[12], .OnCPU, "@cpu");
-    try expectToken(output.items[13], .OnAuto, "@auto");
-    try expectToken(output.items[14], .Map, "map");
-    try expectToken(output.items[15], .Reduce, "reduce");
-    try expectToken(output.items[16], .Using, "using");
-    try expectToken(output.items[17], .Return, "return");
-    try expectToken(output.items[18], .EOF, "");
+    try expectToken(output.items[5], .Bool, "bool");
+    try expectToken(output.items[6], .I8, "i8");
+    try expectToken(output.items[7], .I16, "i16");
+    try expectToken(output.items[8], .I32, "i32");
+    try expectToken(output.items[9], .I64, "i64");
+    try expectToken(output.items[10], .U8, "u8");
+    try expectToken(output.items[11], .U16, "u16");
+    try expectToken(output.items[12], .U32, "u32");
+    try expectToken(output.items[13], .U64, "u64");
+    try expectToken(output.items[14], .F16, "f16");
+    try expectToken(output.items[15], .F32, "f32");
+    try expectToken(output.items[16], .F64, "f64");
+    try expectToken(output.items[17], .OnGPU, "@gpu");
+    try expectToken(output.items[18], .OnCPU, "@cpu");
+    try expectToken(output.items[19], .OnAuto, "@auto");
+    try expectToken(output.items[20], .Map, "map");
+    try expectToken(output.items[21], .Reduce, "reduce");
+    try expectToken(output.items[22], .Return, "return");
+    try expectToken(output.items[23], .EOF, "");
 
     lex.close();
 }
@@ -278,9 +286,9 @@ test "Lexer - scans integer literals as number tokens" {
     const output = try lex.scan();
 
     try testing.expectEqual(@as(usize, 4), output.items.len);
-    try expectToken(output.items[0], .Number, "0");
-    try expectToken(output.items[1], .Number, "42");
-    try expectToken(output.items[2], .Number, "1024");
+    try expectToken(output.items[0], .IntegerLiteral, "0");
+    try expectToken(output.items[1], .IntegerLiteral, "42");
+    try expectToken(output.items[2], .IntegerLiteral, "1024");
     try expectToken(output.items[3], .EOF, "");
 
     lex.close();

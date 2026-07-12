@@ -30,14 +30,21 @@ pub const TokenKind = union(enum) {
 
     String,
 
-    // number types
-    F64: f64,
-    F32: f32,
-    U8: u8,
-    U32: u32,
-    U64: u64,
+    // Scalar types. Literal values are represented by separate token kinds.
+    Bool,
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    F16,
+    F32,
+    F64,
 
-    Number, //f32,i32 //TODO: rework this
+    IntegerLiteral,
     Matrix,
     Array,
 
@@ -49,6 +56,8 @@ pub const TokenKind = union(enum) {
 
     RightAngleBracket,
     LeftAngleBracket,
+    RightSquareBracket,
+    LeftSquareBracket,
 
     Arrow,
     Colon,
@@ -62,7 +71,6 @@ pub const TokenKind = union(enum) {
     Task,
     Map,
     Reduce,
-    Using,
     Return,
 
     // pipeline
@@ -78,12 +86,18 @@ pub const TokenKind = union(enum) {
     const _keywords = std.StaticStringMap(TokenKind).initComptime(.{
         // Types
         .{ "string", .String },
-        .{ "f32", TokenKind{ .F32 = 0 } },
-        .{ "u32", TokenKind{ .U32 = 0 } },
-        .{ "f64", TokenKind{ .F64 = 0 } },
-        .{ "u64", TokenKind{ .U64 = 0 } },
-        .{ "u8", TokenKind{ .U8 = 0 } },
-        .{ "number", .Number },
+        .{ "bool", .Bool },
+        .{ "i8", .I8 },
+        .{ "i16", .I16 },
+        .{ "i32", .I32 },
+        .{ "i64", .I64 },
+        .{ "u8", .U8 },
+        .{ "u16", .U16 },
+        .{ "u32", .U32 },
+        .{ "u64", .U64 },
+        .{ "f16", .F16 },
+        .{ "f32", .F32 },
+        .{ "f64", .F64 },
         .{ "matrix", .Matrix },
         .{ "array", .Array },
 
@@ -94,6 +108,8 @@ pub const TokenKind = union(enum) {
         .{ "{", .LeftBrace },
         .{ ">", .RightAngleBracket },
         .{ "<", .LeftAngleBracket },
+        .{ "]", .RightSquareBracket },
+        .{ "[", .LeftSquareBracket },
         .{ "->", .Arrow },
         .{ ":", .Colon },
         .{ ",", .Comma },
@@ -107,7 +123,6 @@ pub const TokenKind = union(enum) {
         .{ "pipeline", .Pipeline },
         .{ "map", .Map },
         .{ "reduce", .Reduce },
-        .{ "using", .Using },
         .{ "return", .Return },
 
         //
@@ -128,10 +143,17 @@ pub const TokenKind = union(enum) {
             .OnCPU => "@cpu",
             .OnGPU => "@gpu",
             .OnAuto => "@auto",
-            .Number => "number", //TODO: remove later
+            .IntegerLiteral => "integer literal",
+            .Bool => "bool",
+            .I8 => "i8",
+            .I16 => "i16",
+            .I32 => "i32",
+            .I64 => "i64",
             .F32 => "f32",
+            .F16 => "f16",
             .F64 => "f64",
             .U8 => "u8",
+            .U16 => "u16",
             .U32 => "u32",
             .U64 => "u64",
             .String => "string",
@@ -142,11 +164,12 @@ pub const TokenKind = union(enum) {
             .LeftBrace => "{",
             .RightAngleBracket => ">",
             .LeftAngleBracket => "<",
+            .RightSquareBracket => "]",
+            .LeftSquareBracket => "[",
             .RightParenthesis => ")",
             .LeftParenthesis => "(",
             .Map => "map",
             .Reduce => "reduce",
-            .Using => "using",
             .Return => "return",
             .Identifier => "identifier",
             .Pipeline => "pipeline",

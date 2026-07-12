@@ -1,4 +1,4 @@
 # Explicit GPU placement. Use @auto to let the scheduler select CPU or GPU.
 task normalize(input: array<f32>) -> normalized: array<f32> @gpu {
-    map(input) using identity -> normalized;
+    map identity(input) -> normalized;
 }

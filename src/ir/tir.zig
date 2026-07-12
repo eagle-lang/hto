@@ -38,6 +38,7 @@ pub const BufferIR = struct {
     id: BufferId,
     name: []const u8,
     type_expr: Ast.TypeExpression,
+    shape: Ast.Shape,
     producer: ?TaskId,
     consumers: []TaskId,
 };
@@ -113,7 +114,7 @@ pub const Builder = struct {
                 const inputs = try self.allocator.alloc(BufferId, task.params.len);
                 @memset(inputs, unbound_buffer);
                 const output = if (task.output) |named_output|
-                    try self.addBuffer(&buffers, named_output.name, named_output.type_expr, id)
+                    try self.addBuffer(&buffers, named_output.name, named_output.type_expr, named_output.shape, id)
                 else
                     null;
 
@@ -147,7 +148,7 @@ pub const Builder = struct {
         for (tasks.items, task_declarations.items) |*task_ir, task| {
             for (task_ir.inputs, task.params) |*input, param| {
                 if (input.* == unbound_buffer) {
-                    input.* = try self.addBuffer(&buffers, param.name, param.type_expr, null);
+                    input.* = try self.addBuffer(&buffers, param.name, param.type_expr, param.shape, null);
                 }
             }
             task_ir.operations = try self.lowerOperations(task.*, task_ir.*);
@@ -167,6 +168,7 @@ pub const Builder = struct {
         buffers: *std.ArrayList(BufferIR),
         name: []const u8,
         type_expr: Ast.TypeExpression,
+        shape: Ast.Shape,
         producer: ?TaskId,
     ) LowerError!BufferId {
         if (buffers.items.len >= std.math.maxInt(BufferId)) return LowerError.TooManyBuffers;
@@ -175,6 +177,7 @@ pub const Builder = struct {
             .id = id,
             .name = name,
             .type_expr = type_expr,
+            .shape = shape,
             .producer = producer,
             .consumers = &.{},
         });
@@ -288,7 +291,7 @@ test "Graph IR carries buffers across dependency edges" {
     const program = try parseForTest(
         allocator,
         "task load() -> data: array<f32> @cpu {} " ++
-            "task square(x: array<f32>) -> out: array<f32> @gpu { map(x) using square -> out; } " ++
+            "task square(x: array<f32>) -> out: array<f32> @gpu { map square(x) -> out; } " ++
             "task save(x: array<f32>) @cpu {} pipeline p { load -> square -> save }",
     );
     var builder = Builder.init(allocator);
@@ -309,7 +312,7 @@ test "Graph IR creates external buffers for unbound parameters" {
     const allocator = arena.allocator();
     const program = try parseForTest(
         allocator,
-        "task add(a: array<f32>, b: array<f32>) -> out: array<f32> { map(a, b) using add -> out; }",
+        "task add(a: array<f32>, b: array<f32>) -> out: array<f32> { map add(a, b) -> out; }",
     );
     var builder = Builder.init(allocator);
     const ir = try builder.lowerProgram(program);

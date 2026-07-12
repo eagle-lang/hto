@@ -45,13 +45,32 @@ pub const Parameter = struct {
     name: []const u8,
     span: Span,
     type_expr: TypeExpression,
+    shape: Shape,
+};
+
+pub const Dimension = union(enum) {
+    constant: u64,
+    symbolic: []const u8,
+};
+
+pub const MatrixShape = struct {
+    rows: Dimension,
+    columns: Dimension,
+};
+
+pub const Shape = union(enum) {
+    scalar,
+    dynamic_array,
+    dynamic_matrix,
+    array: Dimension,
+    matrix: MatrixShape,
 };
 
 /// Minimal task-body operations for the first executable compiler milestone.
 ///
 /// Example:
-///   map(left, right) using add -> output;
-///   reduce(output) using sum -> total;
+///   map add(left, right) -> output;
+///   reduce sum(output) -> total;
 pub const Operation = union(enum) {
     map: DataParallelOperation,
     reduce: DataParallelOperation,
@@ -72,11 +91,17 @@ pub const TypeExpression = union(enum) {
 };
 
 pub const ScalarType = enum {
+    bool,
     string,
-    f32,
-    f64,
+    i8,
+    i16,
+    i32,
+    i64,
     u8,
+    u16,
     u32,
     u64,
-    number,
+    f16,
+    f32,
+    f64,
 };

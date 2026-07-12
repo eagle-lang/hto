@@ -132,14 +132,14 @@ pub fn Run(init: std.process.Init) !void {
         },
         .run => |run| {
             const inputs = try allocator.alloc(Cpu.Input, run.inputs.len);
-            for (run.inputs, inputs) |assignment, *input| input.* = try Cpu.parseInput(allocator, assignment);
+            for (run.inputs, inputs) |assignment, *input| input.* = try Cpu.parseInputForGraph(allocator, graph, assignment);
             var interpreter = Cpu.Interpreter.init(allocator);
             const result = try interpreter.execute(graph, inputs);
             try Cpu.writeResult(result, &stdout.interface);
         },
         .run_llvm => |run| {
             const inputs = try allocator.alloc(Cpu.Input, run.inputs.len);
-            for (run.inputs, inputs) |assignment, *input| input.* = try Cpu.parseInput(allocator, assignment);
+            for (run.inputs, inputs) |assignment, *input| input.* = try Cpu.parseInputForGraph(allocator, graph, assignment);
 
             var reference_interpreter = Cpu.Interpreter.init(allocator);
             const reference = try reference_interpreter.execute(graph, inputs);
@@ -179,7 +179,7 @@ pub fn Run(init: std.process.Init) !void {
         },
         .run_metal => |run| {
             const inputs = try allocator.alloc(Cpu.Input, run.inputs.len);
-            for (run.inputs, inputs) |assignment, *input| input.* = try Cpu.parseInput(allocator, assignment);
+            for (run.inputs, inputs) |assignment, *input| input.* = try Cpu.parseInputForGraph(allocator, graph, assignment);
 
             var reference_interpreter = Cpu.Interpreter.init(allocator);
             const reference = try reference_interpreter.execute(graph, inputs);

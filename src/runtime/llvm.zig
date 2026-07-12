@@ -35,9 +35,15 @@ pub const Error = error{
     OutOfMemory,
 };
 
-const Map1Fn = *const fn ([*]const f32, [*]f32, u64) callconv(.c) void;
-const Map2Fn = *const fn ([*]const f32, [*]const f32, [*]f32, u64) callconv(.c) void;
-const ReduceFn = *const fn ([*]const f32, *f32, u64) callconv(.c) void;
+const Map1F32Fn = *const fn ([*]const f32, [*]f32, u64) callconv(.c) void;
+const Map2F32Fn = *const fn ([*]const f32, [*]const f32, [*]f32, u64) callconv(.c) void;
+const ReduceF32Fn = *const fn ([*]const f32, *f32, u64) callconv(.c) void;
+const Map1I32Fn = *const fn ([*]const i32, [*]i32, u64) callconv(.c) void;
+const Map2I32Fn = *const fn ([*]const i32, [*]const i32, [*]i32, u64) callconv(.c) void;
+const ReduceI32Fn = *const fn ([*]const i32, *i32, u64) callconv(.c) void;
+const Map1U32Fn = *const fn ([*]const u32, [*]u32, u64) callconv(.c) void;
+const Map2U32Fn = *const fn ([*]const u32, [*]const u32, [*]u32, u64) callconv(.c) void;
+const ReduceU32Fn = *const fn ([*]const u32, *u32, u64) callconv(.c) void;
 
 /// A reusable loaded library. Benchmarks keep one session alive across warm-up
 /// and measured trials so dynamic loading never contaminates kernel samples.
@@ -153,32 +159,81 @@ fn executeOperation(
 ) Error!void {
     switch (operation.kind) {
         .map => {
-            const first = try requireArray(values, operation.inputs[0]);
-            const output = try allocator.alloc(f32, first.len);
-            switch (operation.inputs.len) {
-                1 => {
-                    const function = library.lookup(Map1Fn, symbol) orelse return Error.MissingSymbol;
-                    function(first.ptr, output.ptr, first.len);
-                },
-                2 => {
-                    const second = try requireArray(values, operation.inputs[1]);
-                    if (first.len != second.len) return Error.MismatchedLengths;
-                    const function = library.lookup(Map2Fn, symbol) orelse return Error.MissingSymbol;
-                    function(first.ptr, second.ptr, output.ptr, first.len);
-                },
+            const first = values[@intCast(operation.inputs[0])] orelse return Error.MissingValue;
+            values[@intCast(operation.output)] = switch (first) {
+                .f32_array => |array| .{ .f32_array = try executeMapF32(allocator, library, symbol, operation, values, array) },
+                .i32_array => |array| .{ .i32_array = try executeMapI32(allocator, library, symbol, operation, values, array) },
+                .u32_array => |array| .{ .u32_array = try executeMapU32(allocator, library, symbol, operation, values, array) },
                 else => return Error.UnsupportedType,
-            }
-            values[@intCast(operation.output)] = .{ .f32_array = output };
+            };
         },
         .reduce => {
-            const input = try requireArray(values, operation.inputs[0]);
-            const output = try allocator.create(f32);
-            output.* = 0;
-            const function = library.lookup(ReduceFn, symbol) orelse return Error.MissingSymbol;
-            function(input.ptr, output, input.len);
-            values[@intCast(operation.output)] = .{ .f32_scalar = output.* };
+            const input = values[@intCast(operation.inputs[0])] orelse return Error.MissingValue;
+            values[@intCast(operation.output)] = switch (input) {
+                .f32_array => |array| value: {
+                    var output: f32 = 0;
+                    const function = library.lookup(ReduceF32Fn, symbol) orelse return Error.MissingSymbol;
+                    function(array.ptr, &output, array.len);
+                    break :value .{ .f32_scalar = output };
+                },
+                .i32_array => |array| value: {
+                    var output: i32 = 0;
+                    const function = library.lookup(ReduceI32Fn, symbol) orelse return Error.MissingSymbol;
+                    function(array.ptr, &output, array.len);
+                    break :value .{ .i32_scalar = output };
+                },
+                .u32_array => |array| value: {
+                    var output: u32 = 0;
+                    const function = library.lookup(ReduceU32Fn, symbol) orelse return Error.MissingSymbol;
+                    function(array.ptr, &output, array.len);
+                    break :value .{ .u32_scalar = output };
+                },
+                else => return Error.UnsupportedType,
+            };
         },
     }
+}
+
+fn executeMapF32(allocator: std.mem.Allocator, library: *std.DynLib, symbol: [:0]const u8, operation: GraphIR.OperationIR, values: []?Cpu.Value, first: []const f32) Error![]f32 {
+    const output = try allocator.alloc(f32, first.len);
+    switch (operation.inputs.len) {
+        1 => (library.lookup(Map1F32Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, output.ptr, first.len),
+        2 => {
+            const second = try requireF32Array(values, operation.inputs[1]);
+            if (first.len != second.len) return Error.MismatchedLengths;
+            (library.lookup(Map2F32Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, second.ptr, output.ptr, first.len);
+        },
+        else => return Error.UnsupportedType,
+    }
+    return output;
+}
+
+fn executeMapI32(allocator: std.mem.Allocator, library: *std.DynLib, symbol: [:0]const u8, operation: GraphIR.OperationIR, values: []?Cpu.Value, first: []const i32) Error![]i32 {
+    const output = try allocator.alloc(i32, first.len);
+    switch (operation.inputs.len) {
+        1 => (library.lookup(Map1I32Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, output.ptr, first.len),
+        2 => {
+            const second = try requireI32Array(values, operation.inputs[1]);
+            if (first.len != second.len) return Error.MismatchedLengths;
+            (library.lookup(Map2I32Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, second.ptr, output.ptr, first.len);
+        },
+        else => return Error.UnsupportedType,
+    }
+    return output;
+}
+
+fn executeMapU32(allocator: std.mem.Allocator, library: *std.DynLib, symbol: [:0]const u8, operation: GraphIR.OperationIR, values: []?Cpu.Value, first: []const u32) Error![]u32 {
+    const output = try allocator.alloc(u32, first.len);
+    switch (operation.inputs.len) {
+        1 => (library.lookup(Map1U32Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, output.ptr, first.len),
+        2 => {
+            const second = try requireU32Array(values, operation.inputs[1]);
+            if (first.len != second.len) return Error.MismatchedLengths;
+            (library.lookup(Map2U32Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, second.ptr, output.ptr, first.len);
+        },
+        else => return Error.UnsupportedType,
+    }
+    return output;
 }
 
 fn requiredExternalBuffers(allocator: std.mem.Allocator, graph: GraphIR.ProgramIR) ![]bool {
@@ -215,11 +270,27 @@ fn bindInputs(
     }
 }
 
-fn requireArray(values: []?Cpu.Value, id: GraphIR.BufferId) Error![]const f32 {
+fn requireF32Array(values: []?Cpu.Value, id: GraphIR.BufferId) Error![]const f32 {
     const value = values[@intCast(id)] orelse return Error.MissingValue;
     return switch (value) {
         .f32_array => |array| array,
-        .f32_scalar => Error.UnsupportedType,
+        else => Error.UnsupportedType,
+    };
+}
+
+fn requireI32Array(values: []?Cpu.Value, id: GraphIR.BufferId) Error![]const i32 {
+    const value = values[@intCast(id)] orelse return Error.MissingValue;
+    return switch (value) {
+        .i32_array => |array| array,
+        else => Error.UnsupportedType,
+    };
+}
+
+fn requireU32Array(values: []?Cpu.Value, id: GraphIR.BufferId) Error![]const u32 {
+    const value = values[@intCast(id)] orelse return Error.MissingValue;
+    return switch (value) {
+        .u32_array => |array| array,
+        else => Error.UnsupportedType,
     };
 }
 
@@ -240,7 +311,7 @@ pub fn compare(reference: Cpu.Result, compiled: Cpu.Result, absolute_tolerance: 
                     if (absolute_error > absolute_tolerance + relative_tolerance * @abs(expected_value)) passed = false;
                 }
             },
-            .f32_scalar => return Error.ResultTypeMismatch,
+            else => return Error.ResultTypeMismatch,
         },
         .f32_scalar => |expected| switch (compiled.value) {
             .f32_scalar => |actual| {
@@ -248,7 +319,49 @@ pub fn compare(reference: Cpu.Result, compiled: Cpu.Result, absolute_tolerance: 
                 max_relative_error = max_absolute_error / @max(@abs(expected), std.math.floatEps(f32));
                 passed = max_absolute_error <= absolute_tolerance + relative_tolerance * @abs(expected);
             },
-            .f32_array => return Error.ResultTypeMismatch,
+            else => return Error.ResultTypeMismatch,
+        },
+        .i32_array => |expected| switch (compiled.value) {
+            .i32_array => |actual| {
+                if (expected.len != actual.len) return Error.MismatchedLengths;
+                passed = std.mem.eql(i32, expected, actual);
+                if (!passed) {
+                    max_absolute_error = 1;
+                    max_relative_error = 1;
+                }
+            },
+            else => return Error.ResultTypeMismatch,
+        },
+        .u32_array => |expected| switch (compiled.value) {
+            .u32_array => |actual| {
+                if (expected.len != actual.len) return Error.MismatchedLengths;
+                passed = std.mem.eql(u32, expected, actual);
+                if (!passed) {
+                    max_absolute_error = 1;
+                    max_relative_error = 1;
+                }
+            },
+            else => return Error.ResultTypeMismatch,
+        },
+        .i32_scalar => |expected| switch (compiled.value) {
+            .i32_scalar => |actual| {
+                passed = expected == actual;
+                if (!passed) {
+                    max_absolute_error = 1;
+                    max_relative_error = 1;
+                }
+            },
+            else => return Error.ResultTypeMismatch,
+        },
+        .u32_scalar => |expected| switch (compiled.value) {
+            .u32_scalar => |actual| {
+                passed = expected == actual;
+                if (!passed) {
+                    max_absolute_error = 1;
+                    max_relative_error = 1;
+                }
+            },
+            else => return Error.ResultTypeMismatch,
         },
     }
     return .{

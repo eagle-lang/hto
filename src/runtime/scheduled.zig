@@ -130,7 +130,7 @@ pub fn execute(
                 const output_index: usize = @intCast(operation.output);
                 if (states[output_index].gpu) |*old_buffer| old_buffer.deinit();
                 const allocation_start = std.Io.Clock.Timestamp.now(io, .awake);
-                states[output_index].gpu = try metal_session.createBuffer(null, output_length);
+                states[output_index].gpu = try metal_session.createTypedBuffer(input_buffers[0].scalar, output_length);
                 residency_metrics.buffer_allocation_ns += elapsed(allocation_start, io);
                 residency_metrics.metal_buffer_allocations += 1;
                 states[output_index].host = null;
@@ -239,17 +239,13 @@ fn ensureGpu(
         .host_only, .uninitialized => {},
     };
     const host_value = state.host orelse return error.MissingValue;
-    const array = switch (host_value) {
-        .f32_array => |value| value,
-        .f32_scalar => return error.UnsupportedType,
-    };
     if (state.gpu) |*old_buffer| old_buffer.deinit();
     const start = std.Io.Clock.Timestamp.now(io, .awake);
-    state.gpu = try metal_session.createBuffer(array, array.len);
+    state.gpu = try metal_session.createValueBuffer(host_value);
     metrics.host_to_gpu_ns += elapsed(start, io);
     metrics.metal_buffer_allocations += 1;
     metrics.host_to_gpu_synchronizations += 1;
-    state.element_count = array.len;
+    state.element_count = valueElementCount(host_value);
     state.residency = .synchronized;
     return state.gpu.?;
 }
@@ -275,15 +271,14 @@ fn ensureHost(
         .uninitialized => return error.MissingValue,
     }
     const gpu_buffer = state.gpu orelse return error.MissingValue;
-    const destination = try allocator.alloc(f32, state.element_count);
     const start = std.Io.Clock.Timestamp.now(io, .awake);
-    try metal_session.readBuffer(gpu_buffer, destination);
+    const scalar_result = switch (graph.bufferById(buffer_id).type_expr) {
+        .scalar => true,
+        .array, .matrix => false,
+    };
+    const host_value = try metal_session.readValue(allocator, gpu_buffer, scalar_result);
     metrics.gpu_to_host_ns += elapsed(start, io);
     metrics.gpu_to_host_synchronizations += 1;
-    const host_value: Cpu.Value = switch (graph.bufferById(buffer_id).type_expr) {
-        .scalar => .{ .f32_scalar = destination[0] },
-        .array, .matrix => .{ .f32_array = destination },
-    };
     state.host = host_value;
     state.residency = .synchronized;
     values[index] = host_value;
@@ -300,6 +295,10 @@ fn valueElementCount(value: Cpu.Value) usize {
     return switch (value) {
         .f32_array => |array| array.len,
         .f32_scalar => 1,
+        .i32_array => |array| array.len,
+        .i32_scalar => 1,
+        .u32_array => |array| array.len,
+        .u32_scalar => 1,
     };
 }
 

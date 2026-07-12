@@ -1,5 +1,6 @@
 const std = @import("std");
 const GraphIR = @import("../ir/tir.zig");
+const Ast = @import("../ast/ast.zig");
 const Cpu = @import("../runtime/cpu.zig");
 const LlvmRuntime = @import("../runtime/llvm.zig");
 const Statistics = @import("statistics.zig");
@@ -86,7 +87,7 @@ pub fn prepareInputs(
 ) ![]Cpu.Input {
     if (parsed.options.generated_input_size) |size| return generateInputs(allocator, graph, size);
     const inputs = try allocator.alloc(Cpu.Input, parsed.input_assignments.len);
-    for (parsed.input_assignments, inputs) |assignment, *input| input.* = try Cpu.parseInput(allocator, assignment);
+    for (parsed.input_assignments, inputs) |assignment, *input| input.* = try Cpu.parseInputForGraph(allocator, graph, assignment);
     return inputs;
 }
 
@@ -267,11 +268,10 @@ fn generateInputs(allocator: std.mem.Allocator, graph: GraphIR.ProgramIR, size: 
         }
         if (!required) continue;
         try names.put(buffer.name, {});
-        const values = try allocator.alloc(f32, size);
-        for (values, 0..) |*value, index| {
-            value.* = @as(f32, @floatFromInt((index + buffer.id * 17) % 1024)) / 1024.0;
-        }
-        try inputs.append(allocator, .{ .name = buffer.name, .value = .{ .f32_array = values } });
+        const element_count = try generatedElementCount(buffer.shape, size);
+        const scalar = scalarOf(buffer.type_expr) orelse return error.UnsupportedType;
+        const value = try generateValue(allocator, scalar, buffer.type_expr == .scalar, element_count, buffer.id);
+        try inputs.append(allocator, .{ .name = buffer.name, .value = value });
     }
     return inputs.toOwnedSlice(allocator);
 }
@@ -280,8 +280,75 @@ fn inputElementCount(inputs: []const Cpu.Input) usize {
     for (inputs) |input| switch (input.value) {
         .f32_array => |values| return values.len,
         .f32_scalar => {},
+        .i32_array => |values| return values.len,
+        .i32_scalar => {},
+        .u32_array => |values| return values.len,
+        .u32_scalar => {},
     };
     return 0;
+}
+
+fn scalarOf(type_expr: Ast.TypeExpression) ?Ast.ScalarType {
+    return switch (type_expr) {
+        .scalar => |scalar| scalar,
+        .array => |child| switch (child.*) {
+            .scalar => |scalar| scalar,
+            else => null,
+        },
+        .matrix => |child| switch (child.*) {
+            .scalar => |scalar| scalar,
+            else => null,
+        },
+    };
+}
+
+fn generatedElementCount(shape: Ast.Shape, requested: usize) !usize {
+    return switch (shape) {
+        .scalar => 1,
+        .dynamic_array, .dynamic_matrix => requested,
+        .array => |dimension| switch (dimension) {
+            .symbolic => requested,
+            .constant => |count| if (count == requested) requested else error.GeneratedSizeShapeMismatch,
+        },
+        .matrix => |matrix| count: {
+            const rows = switch (matrix.rows) {
+                .constant => |value| value,
+                .symbolic => break :count requested,
+            };
+            const columns = switch (matrix.columns) {
+                .constant => |value| value,
+                .symbolic => break :count requested,
+            };
+            const count_u64 = std.math.mul(u64, rows, columns) catch return error.GeneratedSizeShapeMismatch;
+            if (count_u64 != requested) return error.GeneratedSizeShapeMismatch;
+            break :count requested;
+        },
+    };
+}
+
+fn generateValue(allocator: std.mem.Allocator, scalar: Ast.ScalarType, is_scalar: bool, count: usize, buffer_id: GraphIR.BufferId) !Cpu.Value {
+    return switch (scalar) {
+        .f32 => value: {
+            const values = try allocator.alloc(f32, count);
+            for (values, 0..) |*item, index|
+                item.* = @as(f32, @floatFromInt((index + buffer_id * 17) % 1024)) / 1024.0;
+            break :value if (is_scalar) .{ .f32_scalar = values[0] } else .{ .f32_array = values };
+        },
+        .i32 => value: {
+            const values = try allocator.alloc(i32, count);
+            for (values, 0..) |*item, index| {
+                const positive: i32 = @intCast((index + buffer_id * 17) % 1024);
+                item.* = positive - 512;
+            }
+            break :value if (is_scalar) .{ .i32_scalar = values[0] } else .{ .i32_array = values };
+        },
+        .u32 => value: {
+            const values = try allocator.alloc(u32, count);
+            for (values, 0..) |*item, index| item.* = @intCast((index + buffer_id * 17) % 1024);
+            break :value if (is_scalar) .{ .u32_scalar = values[0] } else .{ .u32_array = values };
+        },
+        else => error.UnsupportedType,
+    };
 }
 
 fn writeCsv(allocator: std.mem.Allocator, io: std.Io, path: []const u8, rows: []const Row) !void {
