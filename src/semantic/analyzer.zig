@@ -46,14 +46,14 @@ pub const Analyzer = struct {
     }
 
     fn analyzeTask(self: *Analyzer, task: Ast.TaskDeclaration) !void {
-        var symbols = std.StringHashMap(Ast.TypeExpression).init(self.allocator);
+        var symbols = std.StringHashMap(Ast.Parameter).init(self.allocator);
         defer symbols.deinit();
 
         for (task.params) |param| {
             if (symbols.contains(param.name)) {
                 try self.report("duplicate task parameter", param.span);
             } else {
-                try symbols.put(param.name, param.type_expr);
+                try symbols.put(param.name, param);
             }
         }
 
@@ -83,7 +83,7 @@ pub const Analyzer = struct {
         self: *Analyzer,
         task: Ast.TaskDeclaration,
         operation: Ast.DataParallelOperation,
-        symbols: *const std.StringHashMap(Ast.TypeExpression),
+        symbols: *const std.StringHashMap(Ast.Parameter),
     ) !void {
         const output = try self.requireDeclaredOutput(task, operation.output);
         if (output == null) return;
@@ -104,17 +104,19 @@ pub const Analyzer = struct {
 
         if (!types.isContainer(output.?.type_expr)) {
             try self.report("map output must be an array or matrix", operation.output.span);
+        } else if (types.containerScalar(output.?.type_expr)) |scalar| {
+            if (!types.isNumericScalar(scalar)) try self.report("map requires a numeric element type", operation.output.span);
         }
 
         for (operation.inputs) |input| {
-            const input_type = symbols.get(input.name) orelse {
+            const input_parameter = symbols.get(input.name) orelse {
                 try self.report("operation reads an undefined value", input.span);
                 continue;
             };
-            if (!types.isContainer(input_type)) {
+            if (!types.isContainer(input_parameter.type_expr)) {
                 try self.report("map input must be an array or matrix", input.span);
-            } else if (!types.eql(input_type, output.?.type_expr)) {
-                try self.report("map input and output types do not match", input.span);
+            } else if (!types.parametersCompatible(input_parameter, output.?)) {
+                try self.report("map input and output types or shapes do not match", input.span);
             }
         }
     }
@@ -123,7 +125,7 @@ pub const Analyzer = struct {
         self: *Analyzer,
         task: Ast.TaskDeclaration,
         operation: Ast.DataParallelOperation,
-        symbols: *const std.StringHashMap(Ast.TypeExpression),
+        symbols: *const std.StringHashMap(Ast.Parameter),
     ) !void {
         const output = try self.requireDeclaredOutput(task, operation.output);
         if (output == null) return;
@@ -136,16 +138,19 @@ pub const Analyzer = struct {
         }
 
         const input = operation.inputs[0];
-        const input_type = symbols.get(input.name) orelse {
+        const input_parameter = symbols.get(input.name) orelse {
             try self.report("operation reads an undefined value", input.span);
             return;
         };
-        const element_type = types.elementType(input_type) orelse {
+        const element_type = types.elementType(input_parameter.type_expr) orelse {
             try self.report("reduce input must be an array or matrix", input.span);
             return;
         };
         if (!types.eql(element_type, output.?.type_expr)) {
             try self.report("reduce output must match its input element type", operation.output.span);
+        }
+        if (element_type == .scalar and !types.isNumericScalar(element_type.scalar)) {
+            try self.report("reduce requires a numeric element type", input.span);
         }
     }
 
@@ -194,8 +199,8 @@ pub const Analyzer = struct {
                 try self.report("non-initial pipeline task must accept an input", to.span);
                 continue;
             }
-            if (!types.eql(output.type_expr, consumer.params[0].type_expr)) {
-                try self.report("pipeline connects incompatible task types", to.span);
+            if (!types.parametersCompatible(output, consumer.params[0])) {
+                try self.report("pipeline connects incompatible task types or shapes", to.span);
             }
         }
     }
@@ -224,8 +229,8 @@ test "semantic analysis accepts compatible map and reduction tasks" {
     var reporter = try diagnostics.Reporter.init(allocator);
     const valid = try analyzeSource(
         allocator,
-        "task square(x: array<f32>) -> out: array<f32> { map(x) using square -> out; } " ++
-            "task sum(x: array<f32>) -> total: f32 { reduce(x) using sum -> total; }",
+        "task square(x: array<f32>) -> out: array<f32> { map square(x) -> out; } " ++
+            "task sum(x: array<f32>) -> total: f32 { reduce sum(x) -> total; }",
         &reporter,
     );
     try testing.expect(valid);
@@ -238,7 +243,7 @@ test "semantic analysis reports undefined operation inputs" {
     var reporter = try diagnostics.Reporter.init(allocator);
     const valid = try analyzeSource(
         allocator,
-        "task square(x: array<f32>) -> out: array<f32> { map(missing) using square -> out; }",
+        "task square(x: array<f32>) -> out: array<f32> { map square(missing) -> out; }",
         &reporter,
     );
     try testing.expect(!valid);
@@ -267,7 +272,7 @@ test "semantic analysis rejects duplicate parameters and output writers" {
     const valid = try analyzeSource(
         allocator,
         "task bad(x: array<f32>, x: array<f32>) -> out: array<f32> { " ++
-            "map(x) using identity -> out; map(x) using square -> out; }",
+            "map identity(x) -> out; map square(x) -> out; }",
         &reporter,
     );
     try testing.expect(!valid);
@@ -282,7 +287,7 @@ test "semantic analysis rejects unknown operators and invalid arity" {
     const valid = try analyzeSource(
         allocator,
         "task bad(a: array<f32>, b: array<f32>) -> out: array<f32> { " ++
-            "map(a, b) using square -> out; }",
+            "map square(a, b) -> out; }",
         &reporter,
     );
     try testing.expect(!valid);

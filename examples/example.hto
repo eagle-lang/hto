@@ -4,15 +4,15 @@
 # describes logical GPU work; Metal is the first concrete GPU backend.
 
 task normalize(input: array<f32>) -> normalized: array<f32> @auto {
-    map(input) using identity -> normalized;
+    map identity(input) -> normalized;
 }
 
 task square(input: array<f32>) -> squared: array<f32> @auto {
-    map(input) using square -> squared;
+    map square(input) -> squared;
 }
 
 task total(input: array<f32>) -> result: f32 @auto {
-    reduce(input) using sum -> result;
+    reduce sum(input) -> result;
 }
 
 task report(value: f32) @cpu {}

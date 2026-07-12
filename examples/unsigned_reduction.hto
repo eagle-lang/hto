@@ -1,0 +1,12 @@
+# A portable unsigned sum. The backends accumulate in u64 and truncate the
+# result to u32, giving deterministic modulo-2^32 behavior.
+
+task total(values: array<u32>[n]) -> result: u32 @auto {
+    reduce sum(values) -> result;
+}
+
+task save(result: u32) @cpu {}
+
+pipeline unsigned_reduction {
+    total -> save
+}

@@ -1,9 +1,9 @@
 task load_image() -> image: matrix<u8> @cpu {}
 task blur(image: matrix<u8>) -> blurred: matrix<u8> @auto {
-    map(image) using identity -> blurred;
+    map identity(image) -> blurred;
 }
 task threshold(image: matrix<u8>) -> thresholded: matrix<u8> @auto {
-    map(image) using identity -> thresholded;
+    map identity(image) -> thresholded;
 }
 task save_image(image: matrix<u8>) @cpu {}
 

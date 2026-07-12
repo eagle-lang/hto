@@ -6,6 +6,10 @@ const GraphIR = @import("../ir/tir.zig");
 pub const Value = union(enum) {
     f32_array: []f32,
     f32_scalar: f32,
+    i32_array: []i32,
+    i32_scalar: i32,
+    u32_array: []u32,
+    u32_scalar: u32,
 };
 
 pub const Input = struct {
@@ -100,33 +104,79 @@ pub const Interpreter = struct {
     ) ExecuteError!void {
         switch (operation.kind) {
             .map => {
-                const first = try requireArray(values, operation.inputs[0]);
-                const output = try self.allocator.alloc(f32, first.len);
-                switch (operation.opcode) {
-                    .identity => @memcpy(output, first),
-                    .square => for (first, output) |value, *result| {
-                        result.* = value * value;
-                    },
-                    .add, .multiply => {
-                        const second = try requireArray(values, operation.inputs[1]);
-                        if (first.len != second.len) return ExecuteError.MismatchedLengths;
-                        for (first, second, output) |left, right, *result| {
-                            result.* = if (operation.opcode == .add) left + right else left * right;
-                        }
-                    },
-                    .sum => return ExecuteError.UnsupportedType,
-                }
-                values[@intCast(operation.output)] = .{ .f32_array = output };
+                const first = values[@intCast(operation.inputs[0])] orelse return ExecuteError.MissingValue;
+                values[@intCast(operation.output)] = switch (first) {
+                    .f32_array => |array| .{ .f32_array = try self.mapF32(operation, values, array) },
+                    .i32_array => |array| .{ .i32_array = try self.mapI32(operation, values, array) },
+                    .u32_array => |array| .{ .u32_array = try self.mapU32(operation, values, array) },
+                    else => return ExecuteError.UnsupportedType,
+                };
             },
             .reduce => {
                 if (operation.opcode != .sum) return ExecuteError.UnsupportedType;
-                const input = try requireArray(values, operation.inputs[0]);
-                // The language defines f32 sum with an f64 accumulator. This
-                // avoids making a long, left-to-right f32 sum the numerical
-                // oracle for the parallel GPU tree reduction.
-                values[@intCast(operation.output)] = .{ .f32_scalar = stableSum(input) };
+                const input = values[@intCast(operation.inputs[0])] orelse return ExecuteError.MissingValue;
+                values[@intCast(operation.output)] = switch (input) {
+                    .f32_array => |array| .{ .f32_scalar = stableSum(array) },
+                    .i32_array => |array| .{ .i32_scalar = sumI32(array) },
+                    .u32_array => |array| .{ .u32_scalar = sumU32(array) },
+                    else => return ExecuteError.UnsupportedType,
+                };
             },
         }
+    }
+
+    fn mapF32(self: *Interpreter, operation: GraphIR.OperationIR, values: []?Value, first: []const f32) ExecuteError![]f32 {
+        const output = try self.allocator.alloc(f32, first.len);
+        switch (operation.opcode) {
+            .identity => @memcpy(output, first),
+            .square => {
+                for (first, output) |value, *result| result.* = value * value;
+            },
+            .add, .multiply => {
+                const second = try requireF32Array(values, operation.inputs[1]);
+                if (first.len != second.len) return ExecuteError.MismatchedLengths;
+                for (first, second, output) |left, right, *result|
+                    result.* = if (operation.opcode == .add) left + right else left * right;
+            },
+            .sum => return ExecuteError.UnsupportedType,
+        }
+        return output;
+    }
+
+    fn mapI32(self: *Interpreter, operation: GraphIR.OperationIR, values: []?Value, first: []const i32) ExecuteError![]i32 {
+        const output = try self.allocator.alloc(i32, first.len);
+        switch (operation.opcode) {
+            .identity => @memcpy(output, first),
+            .square => {
+                for (first, output) |value, *result| result.* = value *% value;
+            },
+            .add, .multiply => {
+                const second = try requireI32Array(values, operation.inputs[1]);
+                if (first.len != second.len) return ExecuteError.MismatchedLengths;
+                for (first, second, output) |left, right, *result|
+                    result.* = if (operation.opcode == .add) left +% right else left *% right;
+            },
+            .sum => return ExecuteError.UnsupportedType,
+        }
+        return output;
+    }
+
+    fn mapU32(self: *Interpreter, operation: GraphIR.OperationIR, values: []?Value, first: []const u32) ExecuteError![]u32 {
+        const output = try self.allocator.alloc(u32, first.len);
+        switch (operation.opcode) {
+            .identity => @memcpy(output, first),
+            .square => {
+                for (first, output) |value, *result| result.* = value *% value;
+            },
+            .add, .multiply => {
+                const second = try requireU32Array(values, operation.inputs[1]);
+                if (first.len != second.len) return ExecuteError.MismatchedLengths;
+                for (first, second, output) |left, right, *result|
+                    result.* = if (operation.opcode == .add) left +% right else left *% right;
+            },
+            .sum => return ExecuteError.UnsupportedType,
+        }
+        return output;
     }
 };
 
@@ -136,23 +186,126 @@ fn stableSum(input: []const f32) f32 {
     return @floatCast(total);
 }
 
+fn sumI32(input: []const i32) i32 {
+    var total: i64 = 0;
+    for (input) |value| total +%= @as(i64, value);
+    return @truncate(total);
+}
+
+fn sumU32(input: []const u32) u32 {
+    var total: u64 = 0;
+    for (input) |value| total +%= @as(u64, value);
+    return @truncate(total);
+}
+
+fn containerScalar(type_expr: @import("../ast/ast.zig").TypeExpression) ?@import("../ast/ast.zig").ScalarType {
+    return switch (type_expr) {
+        .scalar => |scalar| scalar,
+        .array => |child| switch (child.*) {
+            .scalar => |scalar| scalar,
+            else => null,
+        },
+        .matrix => |child| switch (child.*) {
+            .scalar => |scalar| scalar,
+            else => null,
+        },
+    };
+}
+
+fn validateElementCount(shape: @import("../ast/ast.zig").Shape, actual: usize) ExecuteError!void {
+    const expected: ?u64 = switch (shape) {
+        .scalar => 1,
+        .array => |dimension| switch (dimension) {
+            .constant => |value| value,
+            .symbolic => null,
+        },
+        .matrix => |matrix| matrix_size: {
+            const rows = switch (matrix.rows) {
+                .constant => |value| value,
+                .symbolic => break :matrix_size null,
+            };
+            const columns = switch (matrix.columns) {
+                .constant => |value| value,
+                .symbolic => break :matrix_size null,
+            };
+            break :matrix_size std.math.mul(u64, rows, columns) catch return ExecuteError.InvalidInput;
+        },
+        .dynamic_array, .dynamic_matrix => null,
+    };
+    if (actual == 0 or (expected != null and expected.? != actual)) return ExecuteError.InvalidInput;
+}
+
 pub fn parseInput(allocator: std.mem.Allocator, assignment: []const u8) ExecuteError!Input {
+    return parseInputTyped(allocator, assignment, .f32, .dynamic_array);
+}
+
+pub fn parseInputForGraph(
+    allocator: std.mem.Allocator,
+    graph: GraphIR.ProgramIR,
+    assignment: []const u8,
+) ExecuteError!Input {
     const equals = std.mem.indexOfScalar(u8, assignment, '=') orelse return ExecuteError.InvalidInput;
     if (equals == 0 or equals + 1 >= assignment.len) return ExecuteError.InvalidInput;
     const name = assignment[0..equals];
-    var items = std.mem.splitScalar(u8, assignment[equals + 1 ..], ',');
-    var values = try std.ArrayList(f32).initCapacity(allocator, 0);
-    while (items.next()) |item| {
-        if (item.len == 0) return ExecuteError.InvalidInput;
-        try values.append(allocator, std.fmt.parseFloat(f32, item) catch return ExecuteError.InvalidInput);
+    for (graph.buffers) |buffer| {
+        if (buffer.producer != null or !std.mem.eql(u8, buffer.name, name)) continue;
+        const scalar = containerScalar(buffer.type_expr) orelse return ExecuteError.UnsupportedType;
+        return parseInputTyped(allocator, assignment, scalar, buffer.shape);
     }
-    return .{ .name = name, .value = .{ .f32_array = try values.toOwnedSlice(allocator) } };
+    return ExecuteError.UnknownInput;
+}
+
+fn parseInputTyped(
+    allocator: std.mem.Allocator,
+    assignment: []const u8,
+    scalar: @import("../ast/ast.zig").ScalarType,
+    shape: @import("../ast/ast.zig").Shape,
+) ExecuteError!Input {
+    const equals = std.mem.indexOfScalar(u8, assignment, '=') orelse return ExecuteError.InvalidInput;
+    const name = assignment[0..equals];
+    var items = std.mem.splitScalar(u8, assignment[equals + 1 ..], ',');
+    const value: Value = switch (scalar) {
+        .f32 => value: {
+            var values = try std.ArrayList(f32).initCapacity(allocator, 0);
+            while (items.next()) |item| try values.append(
+                allocator,
+                std.fmt.parseFloat(f32, item) catch return ExecuteError.InvalidInput,
+            );
+            const slice = try values.toOwnedSlice(allocator);
+            try validateElementCount(shape, slice.len);
+            break :value if (shape == .scalar) .{ .f32_scalar = slice[0] } else .{ .f32_array = slice };
+        },
+        .i32 => value: {
+            var values = try std.ArrayList(i32).initCapacity(allocator, 0);
+            while (items.next()) |item| try values.append(
+                allocator,
+                std.fmt.parseInt(i32, item, 10) catch return ExecuteError.InvalidInput,
+            );
+            const slice = try values.toOwnedSlice(allocator);
+            try validateElementCount(shape, slice.len);
+            break :value if (shape == .scalar) .{ .i32_scalar = slice[0] } else .{ .i32_array = slice };
+        },
+        .u32 => value: {
+            var values = try std.ArrayList(u32).initCapacity(allocator, 0);
+            while (items.next()) |item| try values.append(
+                allocator,
+                std.fmt.parseUnsigned(u32, item, 10) catch return ExecuteError.InvalidInput,
+            );
+            const slice = try values.toOwnedSlice(allocator);
+            try validateElementCount(shape, slice.len);
+            break :value if (shape == .scalar) .{ .u32_scalar = slice[0] } else .{ .u32_array = slice };
+        },
+        else => return ExecuteError.UnsupportedType,
+    };
+    return .{ .name = name, .value = value };
 }
 
 pub fn writeResult(result: Result, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.print("Result {s}: ", .{result.name});
     switch (result.value) {
         .f32_scalar => |value| try writer.print("{d}\n", .{value}),
+        .i32_scalar => |value| try writer.print("{d}\n", .{value}),
+        .u32_scalar => |value| try writer.print("{d}\n", .{value}),
         .f32_array => |values| {
             try writer.writeAll("[");
             for (values, 0..) |value, index| {
@@ -161,31 +314,55 @@ pub fn writeResult(result: Result, writer: *std.Io.Writer) std.Io.Writer.Error!v
             }
             try writer.writeAll("]\n");
         },
+        .i32_array => |values| try writeArray(i32, values, writer),
+        .u32_array => |values| try writeArray(u32, values, writer),
     }
 }
 
-fn requireArray(values: []?Value, id: GraphIR.BufferId) ExecuteError![]const f32 {
+fn writeArray(comptime T: type, values: []const T, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    try writer.writeAll("[");
+    for (values, 0..) |value, index| {
+        if (index != 0) try writer.writeAll(", ");
+        try writer.print("{d}", .{value});
+    }
+    try writer.writeAll("]\n");
+}
+
+fn requireF32Array(values: []?Value, id: GraphIR.BufferId) ExecuteError![]const f32 {
     const value = values[@intCast(id)] orelse return ExecuteError.MissingValue;
     return switch (value) {
         .f32_array => |array| array,
-        .f32_scalar => ExecuteError.UnsupportedType,
+        else => ExecuteError.UnsupportedType,
+    };
+}
+
+fn requireI32Array(values: []?Value, id: GraphIR.BufferId) ExecuteError![]const i32 {
+    const value = values[@intCast(id)] orelse return ExecuteError.MissingValue;
+    return switch (value) {
+        .i32_array => |array| array,
+        else => ExecuteError.UnsupportedType,
+    };
+}
+
+fn requireU32Array(values: []?Value, id: GraphIR.BufferId) ExecuteError![]const u32 {
+    const value = values[@intCast(id)] orelse return ExecuteError.MissingValue;
+    return switch (value) {
+        .u32_array => |array| array,
+        else => ExecuteError.UnsupportedType,
     };
 }
 
 fn ensureValueMatchesType(value: Value, type_expr: @import("../ast/ast.zig").TypeExpression) ExecuteError!void {
-    switch (value) {
-        .f32_array => switch (type_expr) {
-            .array => |child| switch (child.*) {
-                .scalar => |scalar| if (scalar != .f32) return ExecuteError.UnsupportedType,
-                else => return ExecuteError.UnsupportedType,
-            },
-            else => return ExecuteError.UnsupportedType,
-        },
-        .f32_scalar => switch (type_expr) {
-            .scalar => |scalar| if (scalar != .f32) return ExecuteError.UnsupportedType,
-            else => return ExecuteError.UnsupportedType,
-        },
-    }
+    const expected = containerScalar(type_expr) orelse return ExecuteError.UnsupportedType;
+    const matches = switch (value) {
+        .f32_array => expected == .f32 and type_expr != .scalar,
+        .f32_scalar => expected == .f32 and type_expr == .scalar,
+        .i32_array => expected == .i32 and type_expr != .scalar,
+        .i32_scalar => expected == .i32 and type_expr == .scalar,
+        .u32_array => expected == .u32 and type_expr != .scalar,
+        .u32_scalar => expected == .u32 and type_expr == .scalar,
+    };
+    if (!matches) return ExecuteError.UnsupportedType;
 }
 
 const testing = std.testing;
@@ -206,7 +383,7 @@ test "CPU backend executes vector addition end to end" {
     defer arena.deinit();
     const allocator = arena.allocator();
     const source =
-        "task add(a: array<f32>, b: array<f32>) -> out: array<f32> { map(a, b) using add -> out; } " ++
+        "task add(a: array<f32>, b: array<f32>) -> out: array<f32> { map add(a, b) -> out; } " ++
         "task save(value: array<f32>) {} pipeline p { add -> save }";
     const lexer = try Lexer.init(allocator, source);
     const parser = try Parser.init(allocator, lexer);
@@ -230,4 +407,28 @@ test "CPU reduction oracle accumulates long f32 inputs in f64" {
         value.* = (input / 1024.0) * (input / 1024.0);
     }
     try testing.expectApproxEqAbs(@as(f32, 349_013.5), stableSum(values), 0.001);
+}
+
+test "CPU backend preserves typed i32 shapes and wrapping arithmetic" {
+    const Lexer = @import("../lexer/lexer.zig").Lexer;
+    const Parser = @import("../parser/parser.zig").Parser;
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const source =
+        "task add(a: array<i32>[n], b: array<i32>[n]) -> out: array<i32>[n] { map add(a, b) -> out; } " ++
+        "task save(value: array<i32>[n]) {} pipeline p { add -> save }";
+    const lexer = try Lexer.init(allocator, source);
+    const parser = try Parser.init(allocator, lexer);
+    const program = try parser.parse();
+    var builder = GraphIR.Builder.init(allocator);
+    const graph = try builder.lowerProgram(program);
+    const inputs = [_]Input{
+        try parseInputForGraph(allocator, graph, "a=2147483647,2,-4"),
+        try parseInputForGraph(allocator, graph, "b=1,3,-8"),
+    };
+    var interpreter = Interpreter.init(allocator);
+    const result = try interpreter.execute(graph, &inputs);
+    try testing.expectEqualSlices(i32, &.{ -2147483648, 5, -12 }, result.value.i32_array);
 }

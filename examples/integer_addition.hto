@@ -1,0 +1,12 @@
+# A portable signed-integer pipeline. HTO defines i32 map arithmetic as
+# two's-complement wrapping arithmetic so CPU, LLVM, and Metal agree.
+
+task vec_add(a: array<i32>[n], b: array<i32>[n]) -> output: array<i32>[n] @auto {
+    map add(a, b) -> output;
+}
+
+task save(result: array<i32>[n]) @cpu {}
+
+pipeline integer_addition {
+    vec_add -> save
+}

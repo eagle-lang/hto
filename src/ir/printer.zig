@@ -67,7 +67,7 @@ test "Graph printer renders external buffers, tasks, and dependencies" {
     defer arena.deinit();
     const allocator = arena.allocator();
     const source =
-        "task vec_add(a: array<f32>, b: array<f32>) -> output: array<f32> @gpu { map(a, b) using add -> output; } " ++
+        "task vec_add(a: array<f32>, b: array<f32>) -> output: array<f32> @gpu { map add(a, b) -> output; } " ++
         "task save(result: array<f32>) @cpu {} pipeline vector_addition { vec_add -> save }";
     const lexer = try Lexer.init(allocator, source);
     const parser = try Parser.init(allocator, lexer);
