@@ -50,8 +50,8 @@ pub const Dependency = struct {
 
 pub const PipelineIR = struct {
     name: []const u8,
-    tasks: []TaskId,
-    dependencies: []Dependency,
+    tasks: []const TaskId,
+    dependencies: []const Dependency,
 };
 
 /// Graph IR is the scheduler-facing contract. Dependency edges carry buffers,

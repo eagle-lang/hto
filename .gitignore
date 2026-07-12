@@ -1,3 +1,6 @@
 .zig-cache
 .vscode
 zig-out/
+build/
+.hto-cache/
+results/
