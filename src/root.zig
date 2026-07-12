@@ -13,6 +13,7 @@ const ArtifactBuilder = @import("./artifact/builder.zig");
 const LlvmRuntime = @import("./runtime/llvm.zig");
 const Benchmark = @import("./benchmark/runner.zig");
 const SchedulerBenchmark = @import("./benchmark/schedulers.zig");
+const Calibration = @import("./calibration/runner.zig");
 const MetalCodegen = @import("./codegen/metal.zig");
 const MetalRuntime = @import("./runtime/metal.zig");
 
@@ -37,6 +38,7 @@ pub const llvm_runtime = @import("./runtime/llvm.zig");
 pub const benchmark = @import("./benchmark/runner.zig");
 pub const benchmark_statistics = @import("./benchmark/statistics.zig");
 pub const scheduler_benchmark = @import("./benchmark/schedulers.zig");
+pub const calibration = @import("./calibration/runner.zig");
 pub const scheduler = @import("./scheduler/scheduler.zig");
 pub const metal_codegen = @import("./codegen/metal.zig");
 pub const metal_runtime = @import("./runtime/metal.zig");
@@ -70,6 +72,7 @@ pub fn Run(init: std.process.Init) !void {
         .run_metal => |value| value.path,
         .benchmark => |value| value.path,
         .benchmark_schedulers => |value| value.path,
+        .calibrate => |value| value.path,
         .help => unreachable,
     };
     const source = try readFile(init.io, allocator, path);
@@ -310,6 +313,42 @@ pub fn Run(init: std.process.Init) !void {
                 );
             }
         },
+        .calibrate => |calibration_invocation| {
+            const parsed = try Calibration.parseArguments(allocator, calibration_invocation.arguments);
+            const kernels = try KernelIR.lower(allocator, graph);
+            var metal_source: std.Io.Writer.Allocating = .init(allocator);
+            try MetalCodegen.render(kernels, &metal_source.writer);
+            const compilation_start = std.Io.Clock.Timestamp.now(init.io, .awake);
+            const artifacts = try ArtifactBuilder.build(allocator, init.io, path, source, kernels);
+            const compilation_ns: u64 = @intCast(compilation_start.untilNow(init.io).raw.nanoseconds);
+            const result = try Calibration.run(
+                allocator,
+                init.io,
+                path,
+                graph,
+                artifacts.library,
+                metal_source.written(),
+                compilation_ns,
+                parsed.options,
+            );
+            try stdout.interface.print(
+                \\Hardware calibration complete
+                \\  CSV:  {s}
+                \\  JSON: {s}
+                \\
+            , .{ result.csv_path, result.json_path });
+            for (result.models) |model| {
+                try stdout.interface.print(
+                    "  {s} ({s}): resident crossover={any}, cold crossover={any} elements\n",
+                    .{
+                        model.task,
+                        model.opcode,
+                        model.resident_crossover_elements,
+                        model.cold_crossover_elements,
+                    },
+                );
+            }
+        },
         .help => unreachable,
     }
     try stdout.flush();
@@ -337,6 +376,7 @@ test {
     _ = benchmark;
     _ = benchmark_statistics;
     _ = scheduler_benchmark;
+    _ = calibration;
     _ = scheduler;
     _ = metal_codegen;
     _ = metal_runtime;
