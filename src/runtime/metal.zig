@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const GraphIR = @import("../ir/tir.zig");
 const Cpu = @import("cpu.zig");
 
@@ -336,5 +337,9 @@ fn logMetalError(prefix: []const u8, message: [*c]u8) void {
 }
 
 test "Metal device is available on the configured macOS target" {
+    if (builtin.os.tag != .macos) {
+        try std.testing.expect(!available());
+        return;
+    }
     if (!available()) return error.SkipZigTest;
 }
