@@ -80,6 +80,7 @@ pub fn build(
             .features = metadata.features,
             .optimization_pipeline = "default<O3>",
             .floating_point_policy = "strict",
+            .sum_accumulator = "f64 with f32 result",
         },
         .artifacts = .{
             .unoptimized_llvm_ir = .{ .path = "unoptimized.ll", .sha256 = unoptimized_hash[0..] },
