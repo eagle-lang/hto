@@ -121,13 +121,20 @@ pub const Interpreter = struct {
             .reduce => {
                 if (operation.opcode != .sum) return ExecuteError.UnsupportedType;
                 const input = try requireArray(values, operation.inputs[0]);
-                var total: f32 = 0;
-                for (input) |value| total += value;
-                values[@intCast(operation.output)] = .{ .f32_scalar = total };
+                // The language defines f32 sum with an f64 accumulator. This
+                // avoids making a long, left-to-right f32 sum the numerical
+                // oracle for the parallel GPU tree reduction.
+                values[@intCast(operation.output)] = .{ .f32_scalar = stableSum(input) };
             },
         }
     }
 };
+
+fn stableSum(input: []const f32) f32 {
+    var total: f64 = 0;
+    for (input) |value| total += @as(f64, value);
+    return @floatCast(total);
+}
 
 pub fn parseInput(allocator: std.mem.Allocator, assignment: []const u8) ExecuteError!Input {
     const equals = std.mem.indexOfScalar(u8, assignment, '=') orelse return ExecuteError.InvalidInput;
@@ -213,4 +220,14 @@ test "CPU backend executes vector addition end to end" {
     var interpreter = Interpreter.init(allocator);
     const result = try interpreter.execute(graph, &inputs);
     try testing.expectEqualSlices(f32, &.{ 5, 7, 9 }, result.value.f32_array);
+}
+
+test "CPU reduction oracle accumulates long f32 inputs in f64" {
+    const values = try testing.allocator.alloc(f32, 1024 * 1024);
+    defer testing.allocator.free(values);
+    for (values, 0..) |*value, index| {
+        const input: f32 = @floatFromInt(index % 1024);
+        value.* = (input / 1024.0) * (input / 1024.0);
+    }
+    try testing.expectApproxEqAbs(@as(f32, 349_013.5), stableSum(values), 0.001);
 }
