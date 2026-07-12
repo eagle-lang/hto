@@ -315,6 +315,10 @@ fn inputElementCount(inputs: []const Cpu.Input) usize {
     for (inputs) |input| switch (input.value) {
         .f32_array => |values| return values.len,
         .f32_scalar => {},
+        .i32_array => |values| return values.len,
+        .i32_scalar => {},
+        .u32_array => |values| return values.len,
+        .u32_scalar => {},
     };
     return 0;
 }

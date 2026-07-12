@@ -12,6 +12,8 @@ pub const ParseErrors = error{
     ExpectedIdentifier,
     ExpectedOperation,
     ExpectedType,
+    ExpectedDimension,
+    InvalidShape,
     EmptyPipeline,
     UnexpectedEOF,
     UnexpectedToken,
@@ -88,6 +90,7 @@ pub const Parser = struct {
 
     fn parseDataParallelOperation(self: *Parser) ParseErrors!Ast.DataParallelOperation {
         const operation_span = self.previous().span();
+        const operator = try self.consumeIdentifier();
         try self.consume(.LeftParenthesis);
         var inputs = try std.ArrayList(Ast.NameRef).initCapacity(self.allocator, 1);
         const first = try self.consumeIdentifier();
@@ -97,8 +100,6 @@ pub const Parser = struct {
             try inputs.append(self.allocator, .{ .name = input.Literal(), .span = input.span() });
         }
         try self.consume(.RightParenthesis);
-        try self.consume(.Using);
-        const operator = try self.consumeIdentifier();
         try self.consume(.Arrow);
         const output = try self.consumeIdentifier();
 
@@ -133,10 +134,12 @@ pub const Parser = struct {
         while (!self.check(.RightParenthesis)) {
             const name = try self.consumeIdentifier();
             try self.consume(.Colon);
+            const type_expr = try self.parseType();
             try params.append(self.allocator, .{
                 .name = name.Literal(),
                 .span = name.span(),
-                .type_expr = try self.parseType(),
+                .type_expr = type_expr,
+                .shape = try self.parseShape(type_expr),
             });
             if (!self.match(.Comma) and !self.check(.RightParenthesis)) return ParseErrors.UnexpectedToken;
         }
@@ -146,10 +149,12 @@ pub const Parser = struct {
     fn parseNamedValue(self: *Parser) ParseErrors!Ast.Parameter {
         const name = try self.consumeIdentifier();
         try self.consume(.Colon);
+        const type_expr = try self.parseType();
         return .{
             .name = name.Literal(),
             .span = name.span(),
-            .type_expr = try self.parseType(),
+            .type_expr = type_expr,
+            .shape = try self.parseShape(type_expr),
         };
     }
 
@@ -157,15 +162,49 @@ pub const Parser = struct {
         const token = self.advance();
         return switch (token.Kind()) {
             .String => .{ .scalar = .string },
+            .Bool => .{ .scalar = .bool },
+            .I8 => .{ .scalar = .i8 },
+            .I16 => .{ .scalar = .i16 },
+            .I32 => .{ .scalar = .i32 },
+            .I64 => .{ .scalar = .i64 },
+            .U16 => .{ .scalar = .u16 },
             .F32 => .{ .scalar = .f32 },
+            .F16 => .{ .scalar = .f16 },
             .F64 => .{ .scalar = .f64 },
             .U8 => .{ .scalar = .u8 },
             .U32 => .{ .scalar = .u32 },
             .U64 => .{ .scalar = .u64 },
-            .Number => .{ .scalar = .number },
             .Array => try self.parseContainerType(.array),
             .Matrix => try self.parseContainerType(.matrix),
             else => ParseErrors.ExpectedType,
+        };
+    }
+
+    fn parseShape(self: *Parser, type_expr: Ast.TypeExpression) ParseErrors!Ast.Shape {
+        return switch (type_expr) {
+            .scalar => .scalar,
+            .array => if (self.match(.LeftSquareBracket)) shape: {
+                const dimension = try self.parseDimension();
+                try self.consume(.RightSquareBracket);
+                break :shape .{ .array = dimension };
+            } else .dynamic_array,
+            .matrix => if (self.match(.LeftSquareBracket)) shape: {
+                const rows = try self.parseDimension();
+                try self.consume(.Comma);
+                const columns = try self.parseDimension();
+                try self.consume(.RightSquareBracket);
+                break :shape .{ .matrix = .{ .rows = rows, .columns = columns } };
+            } else .dynamic_matrix,
+        };
+    }
+
+    fn parseDimension(self: *Parser) ParseErrors!Ast.Dimension {
+        const token = self.advance();
+        return switch (token.Kind()) {
+            .IntegerLiteral => .{ .constant = std.fmt.parseUnsigned(u64, token.Literal(), 10) catch
+                return ParseErrors.ExpectedDimension },
+            .Identifier => .{ .symbolic = token.Literal() },
+            else => ParseErrors.ExpectedDimension,
         };
     }
 
@@ -235,7 +274,7 @@ test "Parser parses a schedulable task body" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const source = "task vec_add(x: array<f32>, y: array<f32>) -> output: array<f32> @gpu { map(x, y) using add -> output; }";
+    const source = "task vec_add(x: array<f32>, y: array<f32>) -> output: array<f32> @gpu { map add(x, y) -> output; }";
     const lexer = try Lexer.init(allocator, source);
     const parser = try Parser.init(allocator, lexer);
     const program = try parser.parse();
@@ -247,6 +286,22 @@ test "Parser parses a schedulable task body" {
     try testing.expectEqualStrings("output", task.output.?.name);
     try testing.expectEqual(@as(usize, 2), task.operations[0].map.inputs.len);
     try testing.expect(task.placement.explicit == .gpu);
+}
+
+test "Parser preserves symbolic array and matrix dimensions" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const source = "task shapes(a: array<i32>[n], b: matrix<f16>[32, k]) @cpu {}";
+    const lexer = try Lexer.init(allocator, source);
+    const parser = try Parser.init(allocator, lexer);
+    const program = try parser.parse();
+    const task = program.declarations[0].task;
+    try testing.expectEqualStrings("n", task.params[0].shape.array.symbolic);
+    try testing.expectEqual(@as(u64, 32), task.params[1].shape.matrix.rows.constant);
+    try testing.expectEqualStrings("k", task.params[1].shape.matrix.columns.symbolic);
+    try testing.expect(task.params[0].type_expr.array.*.scalar == .i32);
+    try testing.expect(task.params[1].type_expr.matrix.*.scalar == .f16);
 }
 
 test "Parser parses a linear pipeline" {

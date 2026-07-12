@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const GraphIR = @import("../ir/tir.zig");
+const Ast = @import("../ast/ast.zig");
 const Cpu = @import("cpu.zig");
 
 const log = std.log.scoped(.metal_runtime);
@@ -75,6 +76,7 @@ pub const Error = error{
 pub const Buffer = struct {
     handle: ?*anyopaque,
     element_count: usize,
+    scalar: Ast.ScalarType,
 
     pub fn deinit(self: *Buffer) void {
         hto_metal_buffer_destroy(self.handle);
@@ -115,12 +117,30 @@ pub const Session = struct {
     }
 
     pub fn createBuffer(self: *Session, initial_data: ?[]const f32, element_count: usize) Error!Buffer {
-        if (element_count == 0) return Error.BufferAllocationFailed;
-        if (initial_data) |data| {
-            if (data.len != element_count) return Error.MismatchedLengths;
-        }
-        var error_message: [*c]u8 = null;
         const data_pointer: [*c]const f32 = if (initial_data) |data| data.ptr else null;
+        return self.createRawBuffer(.f32, data_pointer, element_count);
+    }
+
+    /// Allocates an uninitialized four-byte scalar buffer. HTO's first portable
+    /// execution profile intentionally contains i32, u32, and f32, which share
+    /// one Metal buffer ABI while retaining their language-level type.
+    pub fn createTypedBuffer(self: *Session, scalar: Ast.ScalarType, element_count: usize) Error!Buffer {
+        try ensurePortableScalar(scalar);
+        return self.createRawBuffer(scalar, null, element_count);
+    }
+
+    pub fn createValueBuffer(self: *Session, value: Cpu.Value) Error!Buffer {
+        return switch (value) {
+            .f32_array => |data| self.createRawBuffer(.f32, data.ptr, data.len),
+            .i32_array => |data| self.createRawBuffer(.i32, @ptrCast(data.ptr), data.len),
+            .u32_array => |data| self.createRawBuffer(.u32, @ptrCast(data.ptr), data.len),
+            else => Error.UnsupportedType,
+        };
+    }
+
+    fn createRawBuffer(self: *Session, scalar: Ast.ScalarType, data_pointer: [*c]const f32, element_count: usize) Error!Buffer {
+        if (element_count == 0) return Error.BufferAllocationFailed;
+        var error_message: [*c]u8 = null;
         const handle = hto_metal_buffer_create(
             self.handle,
             data_pointer,
@@ -130,17 +150,43 @@ pub const Session = struct {
             logMetalError("Metal buffer allocation failed", error_message);
             return Error.BufferAllocationFailed;
         };
-        return .{ .handle = handle, .element_count = element_count };
+        return .{ .handle = handle, .element_count = element_count, .scalar = scalar };
     }
 
     pub fn readBuffer(self: *Session, buffer: Buffer, destination: []f32) Error!void {
+        if (buffer.scalar != .f32) return Error.UnsupportedType;
+        try self.readRawBuffer(buffer, destination.ptr, destination.len);
+    }
+
+    pub fn readValue(self: *Session, allocator: std.mem.Allocator, buffer: Buffer, scalar_result: bool) Error!Cpu.Value {
+        return switch (buffer.scalar) {
+            .f32 => value: {
+                const values = try allocator.alloc(f32, buffer.element_count);
+                try self.readRawBuffer(buffer, values.ptr, values.len);
+                break :value if (scalar_result) .{ .f32_scalar = values[0] } else .{ .f32_array = values };
+            },
+            .i32 => value: {
+                const values = try allocator.alloc(i32, buffer.element_count);
+                try self.readRawBuffer(buffer, @ptrCast(values.ptr), values.len);
+                break :value if (scalar_result) .{ .i32_scalar = values[0] } else .{ .i32_array = values };
+            },
+            .u32 => value: {
+                const values = try allocator.alloc(u32, buffer.element_count);
+                try self.readRawBuffer(buffer, @ptrCast(values.ptr), values.len);
+                break :value if (scalar_result) .{ .u32_scalar = values[0] } else .{ .u32_array = values };
+            },
+            else => Error.UnsupportedType,
+        };
+    }
+
+    fn readRawBuffer(self: *Session, buffer: Buffer, destination: [*]f32, element_count: usize) Error!void {
         _ = self;
-        if (destination.len != buffer.element_count) return Error.MismatchedLengths;
+        if (element_count != buffer.element_count) return Error.MismatchedLengths;
         var error_message: [*c]u8 = null;
         if (hto_metal_buffer_read(
             buffer.handle,
-            destination.ptr,
-            destination.len,
+            destination,
+            element_count,
             &error_message,
         ) != 0) {
             logMetalError("Metal buffer read failed", error_message);
@@ -160,6 +206,7 @@ pub const Session = struct {
         const handles = try allocator.alloc(?*anyopaque, inputs.len);
         for (inputs, handles) |input, *handle| {
             if (input.element_count < length) return Error.MismatchedLengths;
+            if (input.scalar != output.scalar) return Error.UnsupportedType;
             handle.* = input.handle;
         }
         const expected_output_length: usize = if (reduction) 1 else length;
@@ -248,37 +295,36 @@ pub const Session = struct {
         operation: GraphIR.OperationIR,
         values: []?Cpu.Value,
     ) Error!KernelExecution {
-        const first = try requireArray(values, operation.inputs[0]);
+        const first = values[@intCast(operation.inputs[0])] orelse return Error.MissingValue;
+        const first_length = valueArrayLength(first) orelse return Error.UnsupportedType;
         const input_buffers = try allocator.alloc(Buffer, operation.inputs.len);
         var initialized: usize = 0;
         errdefer for (input_buffers[0..initialized]) |*buffer| buffer.deinit();
-        input_buffers[0] = try self.createBuffer(first, first.len);
+        input_buffers[0] = try self.createValueBuffer(first);
         initialized += 1;
         for (operation.inputs[1..], input_buffers[1..]) |buffer_id, *buffer| {
-            const input = try requireArray(values, buffer_id);
-            if (input.len != first.len) return Error.MismatchedLengths;
-            buffer.* = try self.createBuffer(input, input.len);
+            const input = values[@intCast(buffer_id)] orelse return Error.MissingValue;
+            const input_length = valueArrayLength(input) orelse return Error.UnsupportedType;
+            if (input_length != first_length) return Error.MismatchedLengths;
+            buffer.* = try self.createValueBuffer(input);
+            if (buffer.scalar != input_buffers[0].scalar) return Error.UnsupportedType;
             initialized += 1;
         }
         defer for (input_buffers) |*buffer| buffer.deinit();
-        const output_length: usize = if (operation.kind == .reduce) 1 else first.len;
-        var output_buffer = try self.createBuffer(null, output_length);
+        const output_length: usize = if (operation.kind == .reduce) 1 else first_length;
+        var output_buffer = try self.createTypedBuffer(input_buffers[0].scalar, output_length);
         defer output_buffer.deinit();
-        const output = try allocator.alloc(f32, output_length);
         const timing = try self.runBuffers(
             allocator,
             symbol,
             input_buffers,
             output_buffer,
-            first.len,
+            first_length,
             operation.kind == .reduce,
         );
-        try self.readBuffer(output_buffer, output);
+        const output = try self.readValue(allocator, output_buffer, operation.kind == .reduce);
         return .{
-            .value = if (operation.kind == .reduce)
-                .{ .f32_scalar = output[0] }
-            else
-                .{ .f32_array = output },
+            .value = output,
             .host_ns = timing.host_ns,
             .gpu_ns = timing.gpu_ns,
         };
@@ -319,12 +365,20 @@ fn bindInputs(
     }
 }
 
-fn requireArray(values: []?Cpu.Value, id: GraphIR.BufferId) Error![]const f32 {
-    const value = values[@intCast(id)] orelse return Error.MissingValue;
+fn valueArrayLength(value: Cpu.Value) ?usize {
     return switch (value) {
-        .f32_array => |array| array,
-        .f32_scalar => Error.UnsupportedType,
+        .f32_array => |array| array.len,
+        .i32_array => |array| array.len,
+        .u32_array => |array| array.len,
+        else => null,
     };
+}
+
+fn ensurePortableScalar(scalar: Ast.ScalarType) Error!void {
+    switch (scalar) {
+        .i32, .u32, .f32 => {},
+        else => return Error.UnsupportedType,
+    }
 }
 
 fn logMetalError(prefix: []const u8, message: [*c]u8) void {
