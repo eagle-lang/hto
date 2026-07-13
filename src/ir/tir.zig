@@ -5,8 +5,22 @@ pub const TaskId = u32;
 pub const BufferId = u32;
 const unbound_buffer = std.math.maxInt(BufferId);
 
-pub const OperationKind = enum { map, reduce, matmul };
-pub const Opcode = enum { identity, square, add, multiply, sum, matmul };
+pub const OperationKind = enum { map, reduce, matmul, fused_map };
+pub const Opcode = enum { identity, square, add, multiply, sum, matmul, fused };
+
+pub const FusedValueSource = union(enum) {
+    input: u32,
+    step: u32,
+};
+
+pub const FusedMapStep = struct {
+    opcode: Opcode,
+    sources: []const FusedValueSource,
+};
+
+pub const FusedMap = struct {
+    steps: []const FusedMapStep,
+};
 
 pub const MatmulShape = struct {
     rows: Ast.Dimension,
@@ -20,6 +34,7 @@ pub const OperationIR = struct {
     inputs: []BufferId,
     output: BufferId,
     matmul_shape: ?MatmulShape = null,
+    fused_map: ?FusedMap = null,
 };
 
 pub const CostFeatures = struct {

@@ -91,6 +91,16 @@ pub fn operationWorkUnits(operation: GraphIR.OperationIR, element_count: u64) u6
         .identity, .sum => element_count,
         .square, .add, .multiply => element_count *| 2,
         .matmul => estimateMatmulOperations(operation, element_count),
+        .fused => fused: {
+            const fused_map = operation.fused_map orelse break :fused 0;
+            var units: u64 = 0;
+            for (fused_map.steps) |step| units +|= switch (step.opcode) {
+                .identity => element_count,
+                .square, .add, .multiply => element_count *| 2,
+                else => 0,
+            };
+            break :fused units;
+        },
     };
 }
 

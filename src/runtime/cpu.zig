@@ -133,7 +133,76 @@ pub const Interpreter = struct {
                     else => return ExecuteError.UnsupportedType,
                 };
             },
+            .fused_map => {
+                const first = values[@intCast(operation.inputs[0])] orelse return ExecuteError.MissingValue;
+                values[@intCast(operation.output)] = switch (first) {
+                    .f32_array => |array| .{ .f32_array = try self.fusedMapF32(operation, values, array.len) },
+                    .i32_array => |array| .{ .i32_array = try self.fusedMapI32(operation, values, array.len) },
+                    .u32_array => |array| .{ .u32_array = try self.fusedMapU32(operation, values, array.len) },
+                    else => return ExecuteError.UnsupportedType,
+                };
+            },
         }
+    }
+
+    fn fusedMapF32(self: *Interpreter, operation: GraphIR.OperationIR, values: []?Value, length: usize) ExecuteError![]f32 {
+        const fused = operation.fused_map orelse return ExecuteError.UnsupportedType;
+        const output = try self.allocator.alloc(f32, length);
+        const step_values = try self.allocator.alloc(f32, fused.steps.len);
+        for (0..length) |index| {
+            for (fused.steps, 0..) |step, step_index| {
+                const left = try fusedSourceF32(operation, values, step_values, step.sources[0], index, length);
+                step_values[step_index] = switch (step.opcode) {
+                    .identity => left,
+                    .square => left * left,
+                    .add => left + try fusedSourceF32(operation, values, step_values, step.sources[1], index, length),
+                    .multiply => left * try fusedSourceF32(operation, values, step_values, step.sources[1], index, length),
+                    else => return ExecuteError.UnsupportedType,
+                };
+            }
+            output[index] = step_values[step_values.len - 1];
+        }
+        return output;
+    }
+
+    fn fusedMapI32(self: *Interpreter, operation: GraphIR.OperationIR, values: []?Value, length: usize) ExecuteError![]i32 {
+        const fused = operation.fused_map orelse return ExecuteError.UnsupportedType;
+        const output = try self.allocator.alloc(i32, length);
+        const step_values = try self.allocator.alloc(i32, fused.steps.len);
+        for (0..length) |index| {
+            for (fused.steps, 0..) |step, step_index| {
+                const left = try fusedSourceI32(operation, values, step_values, step.sources[0], index, length);
+                step_values[step_index] = switch (step.opcode) {
+                    .identity => left,
+                    .square => left *% left,
+                    .add => left +% try fusedSourceI32(operation, values, step_values, step.sources[1], index, length),
+                    .multiply => left *% try fusedSourceI32(operation, values, step_values, step.sources[1], index, length),
+                    else => return ExecuteError.UnsupportedType,
+                };
+            }
+            output[index] = step_values[step_values.len - 1];
+        }
+        return output;
+    }
+
+    fn fusedMapU32(self: *Interpreter, operation: GraphIR.OperationIR, values: []?Value, length: usize) ExecuteError![]u32 {
+        const fused = operation.fused_map orelse return ExecuteError.UnsupportedType;
+        const output = try self.allocator.alloc(u32, length);
+        const step_values = try self.allocator.alloc(u32, fused.steps.len);
+        for (0..length) |index| {
+            for (fused.steps, 0..) |step, step_index| {
+                const left = try fusedSourceU32(operation, values, step_values, step.sources[0], index, length);
+                step_values[step_index] = switch (step.opcode) {
+                    .identity => left,
+                    .square => left *% left,
+                    .add => left +% try fusedSourceU32(operation, values, step_values, step.sources[1], index, length),
+                    .multiply => left *% try fusedSourceU32(operation, values, step_values, step.sources[1], index, length),
+                    else => return ExecuteError.UnsupportedType,
+                };
+            }
+            output[index] = step_values[step_values.len - 1];
+        }
+        return output;
     }
 
     fn matmulF32(self: *Interpreter, operation: GraphIR.OperationIR, values: []?Value, dimensions: MatmulDimensions) ExecuteError![]f32 {
@@ -188,7 +257,7 @@ pub const Interpreter = struct {
                 for (first, second, output) |left, right, *result|
                     result.* = if (operation.opcode == .add) left + right else left * right;
             },
-            .sum, .matmul => return ExecuteError.UnsupportedType,
+            .sum, .matmul, .fused => return ExecuteError.UnsupportedType,
         }
         return output;
     }
@@ -206,7 +275,7 @@ pub const Interpreter = struct {
                 for (first, second, output) |left, right, *result|
                     result.* = if (operation.opcode == .add) left +% right else left *% right;
             },
-            .sum, .matmul => return ExecuteError.UnsupportedType,
+            .sum, .matmul, .fused => return ExecuteError.UnsupportedType,
         }
         return output;
     }
@@ -224,11 +293,44 @@ pub const Interpreter = struct {
                 for (first, second, output) |left, right, *result|
                     result.* = if (operation.opcode == .add) left +% right else left *% right;
             },
-            .sum, .matmul => return ExecuteError.UnsupportedType,
+            .sum, .matmul, .fused => return ExecuteError.UnsupportedType,
         }
         return output;
     }
 };
+
+fn fusedSourceF32(operation: GraphIR.OperationIR, values: []?Value, steps: []const f32, source: GraphIR.FusedValueSource, index: usize, length: usize) ExecuteError!f32 {
+    return switch (source) {
+        .input => |input| value: {
+            const array = try requireF32Array(values, operation.inputs[input]);
+            if (array.len != length) return ExecuteError.MismatchedLengths;
+            break :value array[index];
+        },
+        .step => |step| if (step < steps.len) steps[step] else ExecuteError.UnsupportedType,
+    };
+}
+
+fn fusedSourceI32(operation: GraphIR.OperationIR, values: []?Value, steps: []const i32, source: GraphIR.FusedValueSource, index: usize, length: usize) ExecuteError!i32 {
+    return switch (source) {
+        .input => |input| value: {
+            const array = try requireI32Array(values, operation.inputs[input]);
+            if (array.len != length) return ExecuteError.MismatchedLengths;
+            break :value array[index];
+        },
+        .step => |step| if (step < steps.len) steps[step] else ExecuteError.UnsupportedType,
+    };
+}
+
+fn fusedSourceU32(operation: GraphIR.OperationIR, values: []?Value, steps: []const u32, source: GraphIR.FusedValueSource, index: usize, length: usize) ExecuteError!u32 {
+    return switch (source) {
+        .input => |input| value: {
+            const array = try requireU32Array(values, operation.inputs[input]);
+            if (array.len != length) return ExecuteError.MismatchedLengths;
+            break :value array[index];
+        },
+        .step => |step| if (step < steps.len) steps[step] else ExecuteError.UnsupportedType,
+    };
+}
 
 pub const MatmulDimensions = struct {
     rows: usize,

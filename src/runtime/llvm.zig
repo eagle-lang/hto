@@ -163,7 +163,7 @@ fn executeOperation(
     values: []?Cpu.Value,
 ) Error!void {
     switch (operation.kind) {
-        .map => {
+        .map, .fused_map => {
             const first = values[@intCast(operation.inputs[0])] orelse return Error.MissingValue;
             values[@intCast(operation.output)] = switch (first) {
                 .f32_array => |array| .{ .f32_array = try executeMapF32(allocator, library, symbol, operation, values, array) },

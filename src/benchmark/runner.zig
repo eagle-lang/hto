@@ -12,6 +12,7 @@ pub const Options = struct {
     seed: u64 = 0x48544f5f42454e43,
     generated_input_size: ?usize = null,
     calibration_path: ?[]const u8 = null,
+    fusion: bool = false,
 };
 
 pub const ParsedArguments = struct {
@@ -45,6 +46,9 @@ pub const Result = struct {
     reference_summary: Statistics.Summary,
     llvm_summary: Statistics.Summary,
     effect: Statistics.Effect,
+    unfused_summary: ?Statistics.Summary = null,
+    fused_summary: ?Statistics.Summary = null,
+    fusion_effect: ?Statistics.Effect = null,
 };
 
 pub fn parseArguments(allocator: std.mem.Allocator, arguments: []const []const u8) !ParsedArguments {
@@ -64,6 +68,13 @@ pub fn parseArguments(allocator: std.mem.Allocator, arguments: []const []const u
         } else if (parseOptionValue(argument, "--calibration=")) |value| {
             if (value.len == 0) return error.InvalidBenchmarkOptions;
             options.calibration_path = value;
+        } else if (parseOptionValue(argument, "--fusion=")) |value| {
+            options.fusion = if (std.mem.eql(u8, value, "on"))
+                true
+            else if (std.mem.eql(u8, value, "off"))
+                false
+            else
+                return error.InvalidBenchmarkOptions;
         } else if (std.mem.startsWith(u8, argument, "--")) {
             return error.UnknownBenchmarkOption;
         } else {
@@ -77,6 +88,7 @@ pub fn parseArguments(allocator: std.mem.Allocator, arguments: []const []const u
     if (options.generated_input_size == null and inputs.items.len == 0)
         return error.MissingBenchmarkInputs;
     if (options.generated_input_size == 0) return error.InvalidBenchmarkOptions;
+    if (options.fusion and options.calibration_path != null) return error.FusionCalibrationNotAvailable;
     return .{ .options = options, .input_assignments = try inputs.toOwnedSlice(allocator) };
 }
 
@@ -96,15 +108,22 @@ pub fn run(
     io: std.Io,
     source_path: []const u8,
     graph: GraphIR.ProgramIR,
+    oracle_graph: GraphIR.ProgramIR,
     library_path: []const u8,
+    unfused_library_path: ?[]const u8,
     compilation_ns: u64,
     inputs: []const Cpu.Input,
     options: Options,
 ) !Result {
     var oracle_interpreter = Cpu.Interpreter.init(allocator);
-    const oracle = try oracle_interpreter.execute(graph, inputs);
+    const oracle = try oracle_interpreter.execute(oracle_graph, inputs);
     var llvm_session = try LlvmRuntime.Session.init(allocator, io, library_path);
     defer llvm_session.deinit();
+    var unfused_session: ?LlvmRuntime.Session = if (unfused_library_path) |path|
+        try LlvmRuntime.Session.init(allocator, io, path)
+    else
+        null;
+    defer if (unfused_session) |*session| session.deinit();
 
     const total_rows = (options.warmups + options.repetitions) * 2;
     var rows = try std.ArrayList(Row).initCapacity(allocator, total_rows);
@@ -117,6 +136,7 @@ pub fn run(
         allocator,
         io,
         graph,
+        oracle_graph,
         inputs,
         oracle,
         &llvm_session,
@@ -132,6 +152,7 @@ pub fn run(
         allocator,
         io,
         graph,
+        oracle_graph,
         inputs,
         oracle,
         &llvm_session,
@@ -163,6 +184,50 @@ pub fn run(
         options.bootstrap_iterations,
         options.seed ^ 0x3333,
     );
+    var unfused_summary: ?Statistics.Summary = null;
+    var fused_summary: ?Statistics.Summary = null;
+    var fusion_effect: ?Statistics.Effect = null;
+    if (unfused_session) |*baseline_session| {
+        const unfused_samples = try allocator.alloc(u64, options.repetitions);
+        const fused_samples = try allocator.alloc(u64, options.repetitions);
+        try runFusionRounds(
+            allocator,
+            io,
+            oracle_graph,
+            graph,
+            inputs,
+            oracle,
+            baseline_session,
+            &llvm_session,
+            options.warmups,
+            true,
+            &rng,
+            &rows,
+            null,
+            null,
+            input_size,
+        );
+        try runFusionRounds(
+            allocator,
+            io,
+            oracle_graph,
+            graph,
+            inputs,
+            oracle,
+            baseline_session,
+            &llvm_session,
+            options.repetitions,
+            false,
+            &rng,
+            &rows,
+            unfused_samples,
+            fused_samples,
+            input_size,
+        );
+        unfused_summary = try Statistics.summarize(allocator, unfused_samples, options.bootstrap_iterations, options.seed ^ 0x4444);
+        fused_summary = try Statistics.summarize(allocator, fused_samples, options.bootstrap_iterations, options.seed ^ 0x5555);
+        fusion_effect = try Statistics.pairedEffect(allocator, unfused_samples, fused_samples, options.bootstrap_iterations, options.seed ^ 0x6666);
+    }
 
     const program_name = std.fs.path.stem(source_path);
     const result_directory = try std.fs.path.join(allocator, &.{ "results", program_name });
@@ -179,12 +244,19 @@ pub fn run(
         json_path,
         source_path,
         options,
+        oracle_graph.tasks.len,
+        graph.tasks.len,
+        oracle_graph.buffers.len,
+        graph.buffers.len,
         compilation_ns,
         llvm_session.library_load_ns,
         rows.items,
         reference_summary,
         llvm_summary,
         effect,
+        unfused_summary,
+        fused_summary,
+        fusion_effect,
     );
 
     return .{
@@ -193,13 +265,69 @@ pub fn run(
         .reference_summary = reference_summary,
         .llvm_summary = llvm_summary,
         .effect = effect,
+        .unfused_summary = unfused_summary,
+        .fused_summary = fused_summary,
+        .fusion_effect = fusion_effect,
     };
+}
+
+fn runFusionRounds(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    unfused_graph: GraphIR.ProgramIR,
+    fused_graph: GraphIR.ProgramIR,
+    inputs: []const Cpu.Input,
+    oracle: Cpu.Result,
+    unfused_session: *LlvmRuntime.Session,
+    fused_session: *LlvmRuntime.Session,
+    count: usize,
+    is_warmup: bool,
+    rng: *Statistics.Rng,
+    rows: *std.ArrayList(Row),
+    unfused_samples: ?[]u64,
+    fused_samples: ?[]u64,
+    input_size: usize,
+) !void {
+    const FusionConfiguration = enum { llvm_o3_unfused, llvm_o3_fused };
+    for (0..count) |repetition| {
+        var order = [_]FusionConfiguration{ .llvm_o3_unfused, .llvm_o3_fused };
+        if (rng.next() & 1 == 1) std.mem.swap(FusionConfiguration, &order[0], &order[1]);
+        for (order, 0..) |configuration, order_index| {
+            var trial_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer trial_arena.deinit();
+            const trial_allocator = trial_arena.allocator();
+            const graph = if (configuration == .llvm_o3_unfused) unfused_graph else fused_graph;
+            const session = if (configuration == .llvm_o3_unfused) unfused_session else fused_session;
+            const start = std.Io.Clock.Timestamp.now(io, .awake);
+            const execution = try session.run(trial_allocator, graph, inputs);
+            const end_to_end_ns: u64 = @intCast(start.untilNow(io).raw.nanoseconds);
+            const comparison = try LlvmRuntime.compare(oracle, execution.result, 1e-6, 1e-5);
+            if (!comparison.passed) return error.CorrectnessValidationFailed;
+            if (!is_warmup) switch (configuration) {
+                .llvm_o3_unfused => unfused_samples.?[repetition] = end_to_end_ns,
+                .llvm_o3_fused => fused_samples.?[repetition] = end_to_end_ns,
+            };
+            try rows.append(allocator, .{
+                .configuration = @tagName(configuration),
+                .repetition = repetition,
+                .order_index = order_index,
+                .is_warmup = is_warmup,
+                .input_size = input_size,
+                .end_to_end_ns = end_to_end_ns,
+                .kernel_ns = execution.kernel_total_ns,
+                .correct = true,
+                .max_absolute_error = comparison.max_absolute_error,
+                .max_relative_error = comparison.max_relative_error,
+            });
+        }
+    }
 }
 
 fn runRounds(
     allocator: std.mem.Allocator,
     io: std.Io,
     graph: GraphIR.ProgramIR,
+    oracle_graph: GraphIR.ProgramIR,
     inputs: []const Cpu.Input,
     oracle: Cpu.Result,
     llvm_session: *LlvmRuntime.Session,
@@ -223,7 +351,7 @@ fn runRounds(
             const comparison = switch (configuration) {
                 .zig_reference => comparison: {
                     var interpreter = Cpu.Interpreter.init(trial_allocator);
-                    const result = try interpreter.execute(graph, inputs);
+                    const result = try interpreter.execute(oracle_graph, inputs);
                     break :comparison try LlvmRuntime.compare(oracle, result, 1e-6, 1e-5);
                 },
                 .llvm_o3 => comparison: {
@@ -377,17 +505,34 @@ fn writeJson(
     path: []const u8,
     source_path: []const u8,
     options: Options,
+    original_task_count: usize,
+    executable_task_count: usize,
+    original_buffer_count: usize,
+    executable_buffer_count: usize,
     compilation_ns: u64,
     library_load_ns: u64,
     rows: []const Row,
     reference_summary: Statistics.Summary,
     llvm_summary: Statistics.Summary,
     effect: Statistics.Effect,
+    unfused_summary: ?Statistics.Summary,
+    fused_summary: ?Statistics.Summary,
+    fusion_effect: ?Statistics.Effect,
 ) !void {
     const value = .{
         .schema_version = 1,
         .source_path = source_path,
         .options = options,
+        .fusion = .{
+            .enabled = options.fusion,
+            .original_task_count = original_task_count,
+            .executable_task_count = executable_task_count,
+            .eliminated_tasks = original_task_count - executable_task_count,
+            .original_buffer_count = original_buffer_count,
+            .executable_buffer_count = executable_buffer_count,
+            .eliminated_intermediate_buffers = original_buffer_count - executable_buffer_count,
+            .kernel_launches_eliminated_per_pipeline_run = original_task_count - executable_task_count,
+        },
         .compilation_ns = compilation_ns,
         .library_load_ns = library_load_ns,
         .configurations = [_][]const u8{ "zig_reference", "llvm_o3" },
@@ -404,6 +549,16 @@ fn writeJson(
             .speedup_ci_high = effect.speedup_ci_high,
             .paired_cohens_dz = effect.paired_cohens_dz,
         },
+        .fusion_comparison = if (fusion_effect) |value| .{
+            .baseline = "llvm_o3_unfused",
+            .treatment = "llvm_o3_fused",
+            .unfused_summary = unfused_summary.?,
+            .fused_summary = fused_summary.?,
+            .speedup_ratio = value.speedup_ratio,
+            .speedup_ci_low = value.speedup_ci_low,
+            .speedup_ci_high = value.speedup_ci_high,
+            .paired_cohens_dz = value.paired_cohens_dz,
+        } else null,
     };
     var output: std.Io.Writer.Allocating = .init(allocator);
     try output.writer.print("{f}\n", .{std.json.fmt(value, .{ .whitespace = .indent_2 })});
@@ -436,4 +591,16 @@ test "benchmark arguments parse reproducible generated inputs" {
     try testing.expectEqual(@as(usize, 12), parsed.options.repetitions);
     try testing.expectEqual(@as(?usize, 4096), parsed.options.generated_input_size);
     try testing.expectEqual(@as(u64, 42), parsed.options.seed);
+}
+
+test "benchmark arguments parse opt-in fusion" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try parseArguments(arena.allocator(), &.{
+        "--fusion=on",
+        "--repetitions=2",
+        "--bootstrap=100",
+        "--size=1024",
+    });
+    try testing.expect(parsed.options.fusion);
 }

@@ -1,0 +1,19 @@
+# This chain is eligible for opt-in fusion: both tasks use automatic placement,
+# the intermediate has one consumer, and the combined kernel has two inputs.
+
+task add(
+    a: array<f32>[n],
+    b: array<f32>[n]
+) -> sum: array<f32>[n] @auto {
+    map add(a, b) -> sum;
+}
+
+task square(sum: array<f32>[n]) -> output: array<f32>[n] @auto {
+    map square(sum) -> output;
+}
+
+task save(result: array<f32>[n]) @cpu {}
+
+pipeline fused_elementwise {
+    add -> square -> save
+}

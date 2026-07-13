@@ -3,6 +3,7 @@ const std = @import("std");
 const Lexer = @import("./lexer/lexer.zig").Lexer;
 const Parser = @import("./parser/parser.zig").Parser;
 const GraphIR = @import("./ir/tir.zig");
+const Fusion = @import("./ir/fusion.zig");
 const GraphPrinter = @import("./ir/printer.zig");
 const Analyzer = @import("./semantic/analyzer.zig").Analyzer;
 const Cli = @import("./cli.zig");
@@ -27,6 +28,7 @@ pub const lexer = @import("./lexer/lexer.zig");
 pub const ast = @import("./ast/ast.zig");
 pub const parser = @import("./parser/parser.zig");
 pub const graph_ir = @import("./ir/tir.zig");
+pub const graph_fusion = @import("./ir/fusion.zig");
 pub const semantic = @import("./semantic/analyzer.zig");
 pub const cli = @import("./cli.zig");
 pub const graph_printer = @import("./ir/printer.zig");
@@ -221,17 +223,35 @@ pub fn Run(init: std.process.Init) !void {
         },
         .benchmark => |benchmark_invocation| {
             const parsed = try Benchmark.parseArguments(allocator, benchmark_invocation.arguments);
-            const inputs = try Benchmark.prepareInputs(allocator, graph, parsed);
-            const kernels = try KernelIR.lower(allocator, graph);
+            const execution_graph = if (parsed.options.fusion) fused: {
+                const result = try Fusion.run(allocator, graph);
+                if (result.fused_groups == 0) return error.NoFusibleMapChains;
+                break :fused result.program;
+            } else graph;
+            const inputs = try Benchmark.prepareInputs(allocator, execution_graph, parsed);
+            const kernels = try KernelIR.lower(allocator, execution_graph);
+            const unfused_library: ?[]const u8 = if (parsed.options.fusion) baseline: {
+                const unfused_kernels = try KernelIR.lower(allocator, graph);
+                const unfused_artifacts = try ArtifactBuilder.build(allocator, init.io, path, source, unfused_kernels);
+                break :baseline unfused_artifacts.library;
+            } else null;
             const compilation_start = std.Io.Clock.Timestamp.now(init.io, .awake);
-            const artifacts = try ArtifactBuilder.build(allocator, init.io, path, source, kernels);
+            const artifacts = try ArtifactBuilder.buildWithOptions(allocator, init.io, path, source, kernels, .{
+                .fusion_enabled = parsed.options.fusion,
+                .original_task_count = graph.tasks.len,
+                .executable_task_count = execution_graph.tasks.len,
+                .original_buffer_count = graph.buffers.len,
+                .executable_buffer_count = execution_graph.buffers.len,
+            });
             const compilation_ns: u64 = @intCast(compilation_start.untilNow(init.io).raw.nanoseconds);
             const result = try Benchmark.run(
                 allocator,
                 init.io,
                 path,
+                execution_graph,
                 graph,
                 artifacts.library,
+                unfused_library,
                 compilation_ns,
                 inputs,
                 parsed.options,
@@ -261,20 +281,44 @@ pub fn Run(init: std.process.Init) !void {
                 result.effect.speedup_ci_high,
                 result.effect.paired_cohens_dz,
             });
+            if (result.fusion_effect) |effect| try stdout.interface.print(
+                \\Fusion effect (LLVM O3 unfused vs fused)
+                \\  speedup: {d:.4}x
+                \\  95% CI:  [{d:.4}x, {d:.4}x]
+                \\  paired Cohen's dz: {any}
+                \\
+            , .{
+                effect.speedup_ratio,
+                effect.speedup_ci_low,
+                effect.speedup_ci_high,
+                effect.paired_cohens_dz,
+            });
         },
         .benchmark_schedulers => |benchmark_invocation| {
             const parsed = try Benchmark.parseArguments(allocator, benchmark_invocation.arguments);
-            const inputs = try Benchmark.prepareInputs(allocator, graph, parsed);
-            const kernels = try KernelIR.lower(allocator, graph);
+            const execution_graph = if (parsed.options.fusion) fused: {
+                const result = try Fusion.run(allocator, graph);
+                if (result.fused_groups == 0) return error.NoFusibleMapChains;
+                break :fused result.program;
+            } else graph;
+            const inputs = try Benchmark.prepareInputs(allocator, execution_graph, parsed);
+            const kernels = try KernelIR.lower(allocator, execution_graph);
             var metal_source: std.Io.Writer.Allocating = .init(allocator);
             try MetalCodegen.render(kernels, &metal_source.writer);
             const compilation_start = std.Io.Clock.Timestamp.now(init.io, .awake);
-            const artifacts = try ArtifactBuilder.build(allocator, init.io, path, source, kernels);
+            const artifacts = try ArtifactBuilder.buildWithOptions(allocator, init.io, path, source, kernels, .{
+                .fusion_enabled = parsed.options.fusion,
+                .original_task_count = graph.tasks.len,
+                .executable_task_count = execution_graph.tasks.len,
+                .original_buffer_count = graph.buffers.len,
+                .executable_buffer_count = execution_graph.buffers.len,
+            });
             const compilation_ns: u64 = @intCast(compilation_start.untilNow(init.io).raw.nanoseconds);
             const result = try SchedulerBenchmark.run(
                 allocator,
                 init.io,
                 path,
+                execution_graph,
                 graph,
                 artifacts.library,
                 metal_source.written(),
@@ -365,6 +409,7 @@ test {
     _ = ast;
     _ = parser;
     _ = graph_ir;
+    _ = graph_fusion;
     _ = semantic;
     _ = cli;
     _ = graph_printer;

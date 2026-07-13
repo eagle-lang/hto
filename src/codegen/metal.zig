@@ -15,6 +15,7 @@ pub fn render(program: KernelIR.Program, writer: *std.Io.Writer) !void {
             .map => try renderMap(kernel, writer),
             .reduce => try renderReduction(kernel, writer),
             .matmul => try renderMatmul(kernel, writer),
+            .fused_map => try renderFusedMap(kernel, writer),
         }
         try writer.writeAll("\n");
     }
@@ -40,8 +41,65 @@ fn renderMap(kernel: KernelIR.Kernel, writer: *std.Io.Writer) !void {
         .multiply => try writer.print("{s}[index] * {s}[index]", .{ kernel.inputs[0].name, kernel.inputs[1].name }),
         .sum => return error.InvalidMetalKernel,
         .matmul => return error.InvalidMetalKernel,
+        .fused => return error.InvalidMetalKernel,
     }
     try writer.writeAll(";\n}\n");
+}
+
+fn renderFusedMap(kernel: KernelIR.Kernel, writer: *std.Io.Writer) !void {
+    const fused = kernel.fused_map orelse return error.InvalidMetalKernel;
+    if (kernel.opcode != .fused or kernel.inputs.len == 0 or kernel.inputs.len > 2 or fused.steps.len < 2)
+        return error.InvalidMetalKernel;
+    const type_name = try metalScalarName(kernel.output.type.scalar);
+    try writer.print("kernel void {s}(\n", .{kernel.name});
+    for (kernel.inputs, 0..) |input, index| {
+        if (!input.type.isContainer() or input.type.scalar != kernel.output.type.scalar)
+            return error.InvalidMetalKernel;
+        try writer.print("    device const {s}* {s} [[buffer({d})]],\n", .{ type_name, input.name, index });
+    }
+    try writer.print("    device {s}* {s} [[buffer({d})]],\n", .{ type_name, kernel.output.name, kernel.inputs.len });
+    try writer.print("    constant ulong& length [[buffer({d})]],\n", .{kernel.inputs.len + 1});
+    try writer.writeAll("    uint index [[thread_position_in_grid]]) {\n");
+    try writer.writeAll("    if (index >= length) return;\n");
+    for (fused.steps, 0..) |step, step_index| {
+        if (step.sources.len == 0) return error.InvalidMetalKernel;
+        try writer.print("    {s} fused_{d} = ", .{ type_name, step_index });
+        try writeFusedSource(kernel, step.sources[0], step_index, writer);
+        switch (step.opcode) {
+            .identity => {},
+            .square => {
+                try writer.writeAll(" * ");
+                try writeFusedSource(kernel, step.sources[0], step_index, writer);
+            },
+            .add, .multiply => {
+                if (step.sources.len != 2) return error.InvalidMetalKernel;
+                try writer.writeAll(if (step.opcode == .add) " + " else " * ");
+                try writeFusedSource(kernel, step.sources[1], step_index, writer);
+            },
+            else => return error.InvalidMetalKernel,
+        }
+        try writer.writeAll(";\n");
+    }
+    try writer.print("    {s}[index] = fused_{d};\n", .{ kernel.output.name, fused.steps.len - 1 });
+    try writer.writeAll("}\n");
+}
+
+fn writeFusedSource(
+    kernel: KernelIR.Kernel,
+    source: @import("../ir/tir.zig").FusedValueSource,
+    completed_steps: usize,
+    writer: *std.Io.Writer,
+) !void {
+    switch (source) {
+        .input => |index| {
+            if (index >= kernel.inputs.len) return error.InvalidMetalKernel;
+            try writer.print("{s}[index]", .{kernel.inputs[index].name});
+        },
+        .step => |index| {
+            if (index >= completed_steps) return error.InvalidMetalKernel;
+            try writer.print("fused_{d}", .{index});
+        },
+    }
 }
 
 fn renderMatmul(kernel: KernelIR.Kernel, writer: *std.Io.Writer) !void {
@@ -231,4 +289,31 @@ test "Metal backend emits two-dimensional matrix multiplication" {
     try testing.expect(std.mem.indexOf(u8, source, "uint2 position [[thread_position_in_grid]]") != null);
     try testing.expect(std.mem.indexOf(u8, source, "row * inner + k") != null);
     try testing.expect(std.mem.indexOf(u8, source, "k * columns + column") != null);
+}
+
+test "Metal backend emits a fused add-square expression" {
+    const inputs = [_]KernelIR.Parameter{
+        .{ .name = "a", .type = .{ .scalar = .f32, .container = .array }, .shape = .dynamic_array },
+        .{ .name = "b", .type = .{ .scalar = .f32, .container = .array }, .shape = .dynamic_array },
+    };
+    const add_sources = [_]@import("../ir/tir.zig").FusedValueSource{ .{ .input = 0 }, .{ .input = 1 } };
+    const square_sources = [_]@import("../ir/tir.zig").FusedValueSource{.{ .step = 0 }};
+    const steps = [_]@import("../ir/tir.zig").FusedMapStep{
+        .{ .opcode = .add, .sources = &add_sources },
+        .{ .opcode = .square, .sources = &square_sources },
+    };
+    const kernels = [_]KernelIR.Kernel{.{
+        .name = "add__square__fused",
+        .kind = .fused_map,
+        .opcode = .fused,
+        .inputs = &inputs,
+        .output = .{ .name = "out", .type = .{ .scalar = .f32, .container = .array }, .shape = .dynamic_array },
+        .fused_map = .{ .steps = &steps },
+    }};
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    try render(.{ .kernels = &kernels }, &output.writer);
+    const source = output.written();
+    try testing.expect(std.mem.indexOf(u8, source, "float fused_0 = a[index] + b[index]") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "float fused_1 = fused_0 * fused_0") != null);
 }

@@ -1,6 +1,7 @@
 # Square matrix multiplication uses an explicit symbolic shape. The runtime
 # infers n from each flat input length and validates that it is a perfect square.
 
+
 task multiply(
     a: matrix<f32>[n, n],
     b: matrix<f32>[n, n]

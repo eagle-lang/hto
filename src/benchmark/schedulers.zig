@@ -73,6 +73,7 @@ pub fn run(
     io: std.Io,
     source_path: []const u8,
     graph: GraphIR.ProgramIR,
+    oracle_graph: GraphIR.ProgramIR,
     library_path: []const u8,
     metal_source: []const u8,
     compilation_ns: u64,
@@ -81,7 +82,7 @@ pub fn run(
 ) !Result {
     if (!Metal.available()) return error.MetalUnavailable;
     var oracle_interpreter = Cpu.Interpreter.init(allocator);
-    const oracle = try oracle_interpreter.execute(graph, inputs);
+    const oracle = try oracle_interpreter.execute(oracle_graph, inputs);
     var llvm_session = try Llvm.Session.init(allocator, io, library_path);
     defer llvm_session.deinit();
     var metal_session = try Metal.Session.init(allocator, io, metal_source);
@@ -184,6 +185,10 @@ pub fn run(
         json_path,
         source_path,
         options,
+        oracle_graph.tasks.len,
+        graph.tasks.len,
+        oracle_graph.buffers.len,
+        graph.buffers.len,
         compilation_ns,
         llvm_session.library_load_ns,
         metal_session.shader_compilation_ns,
@@ -359,6 +364,10 @@ fn writeJson(
     path: []const u8,
     source_path: []const u8,
     options: Benchmark.Options,
+    original_task_count: usize,
+    executable_task_count: usize,
+    original_buffer_count: usize,
+    executable_buffer_count: usize,
     compilation_ns: u64,
     library_load_ns: u64,
     shader_compilation_ns: u64,
@@ -374,6 +383,16 @@ fn writeJson(
         .experiment = "scheduler_comparison",
         .source_path = source_path,
         .options = options,
+        .fusion = .{
+            .enabled = options.fusion,
+            .original_task_count = original_task_count,
+            .executable_task_count = executable_task_count,
+            .eliminated_tasks = original_task_count - executable_task_count,
+            .original_buffer_count = original_buffer_count,
+            .executable_buffer_count = executable_buffer_count,
+            .eliminated_intermediate_buffers = original_buffer_count - executable_buffer_count,
+            .kernel_launches_eliminated_per_pipeline_run = original_task_count - executable_task_count,
+        },
         .cost_model = cost_model,
         .cost_source = if (options.calibration_path == null) "analytical defaults" else "hardware calibration",
         .calibration_path = options.calibration_path,

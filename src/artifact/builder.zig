@@ -16,6 +16,14 @@ pub const Result = struct {
 
 pub const Error = error{ LinkFailed, InvalidProgramName };
 
+pub const Options = struct {
+    fusion_enabled: bool = false,
+    original_task_count: usize = 0,
+    executable_task_count: usize = 0,
+    original_buffer_count: usize = 0,
+    executable_buffer_count: usize = 0,
+};
+
 /// Produces inspectable AOT artifacts. Rebuilding the same source path replaces
 /// files in its program directory, preventing stale objects from being mixed
 /// with newly generated IR.
@@ -26,7 +34,22 @@ pub fn build(
     source: []const u8,
     kernels: KernelIR.Program,
 ) !Result {
-    const program_name = try sanitizeName(allocator, std.fs.path.stem(source_path));
+    return buildWithOptions(allocator, io, source_path, source, kernels, .{});
+}
+
+pub fn buildWithOptions(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    source_path: []const u8,
+    source: []const u8,
+    kernels: KernelIR.Program,
+    options: Options,
+) !Result {
+    const base_name = try sanitizeName(allocator, std.fs.path.stem(source_path));
+    const program_name = if (options.fusion_enabled)
+        try std.fmt.allocPrint(allocator, "{s}-fused", .{base_name})
+    else
+        base_name;
     const directory = try std.fs.path.join(allocator, &.{ "build", program_name });
     try std.Io.Dir.cwd().createDirPath(io, directory);
 
@@ -67,6 +90,19 @@ pub fn build(
         .compiler = .{
             .git_commit = git.commit,
             .working_tree_dirty = git.dirty,
+        },
+        .optimizations = .{
+            .elementwise_fusion = options.fusion_enabled,
+            .original_task_count = options.original_task_count,
+            .executable_task_count = options.executable_task_count,
+            .eliminated_tasks = if (options.original_task_count >= options.executable_task_count)
+                options.original_task_count - options.executable_task_count
+            else
+                0,
+            .eliminated_intermediate_buffers = if (options.original_buffer_count >= options.executable_buffer_count)
+                options.original_buffer_count - options.executable_buffer_count
+            else
+                0,
         },
         .llvm = .{
             .version = .{

@@ -27,6 +27,7 @@ pub const Kernel = struct {
     opcode: GraphIR.Opcode,
     inputs: []const Parameter,
     output: Parameter,
+    fused_map: ?GraphIR.FusedMap = null,
 };
 
 pub const Program = struct {
@@ -53,6 +54,7 @@ pub fn lower(allocator: std.mem.Allocator, graph: GraphIR.ProgramIR) LowerError!
                 .name = task.name,
                 .kind = operation.kind,
                 .opcode = operation.opcode,
+                .fused_map = operation.fused_map,
                 .inputs = try inputs.toOwnedSlice(allocator),
                 .output = .{
                     .name = output_buffer.name,

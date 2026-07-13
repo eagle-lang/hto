@@ -1,5 +1,6 @@
 const std = @import("std");
 const KernelIR = @import("../ir/kernel.zig");
+const GraphIR = @import("../ir/tir.zig");
 
 const llvm = @cImport({
     @cInclude("llvm-c/Core.h");
@@ -118,6 +119,7 @@ pub const Backend = struct {
             .map => try self.emitMap(kernel),
             .reduce => try self.emitReduce(kernel),
             .matmul => try self.emitMatmul(kernel),
+            .fused_map => try self.emitFusedMap(kernel),
         };
         try self.verify();
     }
@@ -254,7 +256,7 @@ pub const Backend = struct {
             else
                 return Error.InvalidKernel,
             .sum => return Error.InvalidKernel,
-            .matmul => return Error.InvalidKernel,
+            .matmul, .fused => return Error.InvalidKernel,
         };
         const output_pointer = llvm.LLVMGetParam(function, @intCast(kernel.inputs.len));
         var output_indices = [_]llvm.LLVMValueRef{index};
@@ -472,6 +474,104 @@ pub const Backend = struct {
         _ = llvm.LLVMBuildRetVoid(builder);
     }
 
+    fn emitFusedMap(self: *Backend, kernel: KernelIR.Kernel) Error!void {
+        const fused = kernel.fused_map orelse return Error.InvalidKernel;
+        if (kernel.opcode != .fused or kernel.inputs.len == 0 or kernel.inputs.len > 2 or
+            !kernel.output.type.isContainer() or fused.steps.len < 2)
+            return Error.InvalidKernel;
+        for (kernel.inputs) |input| {
+            if (!input.type.isContainer() or input.type.scalar != kernel.output.type.scalar)
+                return Error.InvalidKernel;
+        }
+
+        const element_type = self.llvmScalarType(kernel.output.type.scalar);
+        const floating_point = kernel.output.type.scalar == .f32;
+        const i64_type = llvm.LLVMInt64TypeInContext(self.context);
+        const pointer_type = llvm.LLVMPointerTypeInContext(self.context, 0);
+        const parameter_count = kernel.inputs.len + 2;
+        const parameter_types = try self.allocator.alloc(llvm.LLVMTypeRef, parameter_count);
+        for (parameter_types[0..kernel.inputs.len]) |*parameter_type| parameter_type.* = pointer_type;
+        parameter_types[kernel.inputs.len] = pointer_type;
+        parameter_types[kernel.inputs.len + 1] = i64_type;
+        const function_type = llvm.LLVMFunctionType(
+            llvm.LLVMVoidTypeInContext(self.context),
+            parameter_types.ptr,
+            @intCast(parameter_types.len),
+            0,
+        );
+        const function_name = try self.allocator.dupeZ(u8, kernel.name);
+        const function = llvm.LLVMAddFunction(self.module, function_name.ptr, function_type);
+        self.nameParameters(function, kernel);
+        self.addPointerAttributes(function, kernel.inputs.len);
+
+        const entry = llvm.LLVMAppendBasicBlockInContext(self.context, function, "entry");
+        const loop = llvm.LLVMAppendBasicBlockInContext(self.context, function, "loop");
+        const body = llvm.LLVMAppendBasicBlockInContext(self.context, function, "body");
+        const exit = llvm.LLVMAppendBasicBlockInContext(self.context, function, "exit");
+        const builder = llvm.LLVMCreateBuilderInContext(self.context) orelse return Error.OutOfMemory;
+        defer llvm.LLVMDisposeBuilder(builder);
+        llvm.LLVMPositionBuilderAtEnd(builder, entry);
+        _ = llvm.LLVMBuildBr(builder, loop);
+        llvm.LLVMPositionBuilderAtEnd(builder, loop);
+        const index = llvm.LLVMBuildPhi(builder, i64_type, "i");
+        const length = llvm.LLVMGetParam(function, @intCast(kernel.inputs.len + 1));
+        const condition = llvm.LLVMBuildICmp(builder, llvm.LLVMIntULT, index, length, "in_bounds");
+        _ = llvm.LLVMBuildCondBr(builder, condition, body, exit);
+
+        llvm.LLVMPositionBuilderAtEnd(builder, body);
+        const input_values = try self.allocator.alloc(llvm.LLVMValueRef, kernel.inputs.len);
+        for (input_values, 0..) |*input_value, input_index| {
+            var indices = [_]llvm.LLVMValueRef{index};
+            const address = llvm.LLVMBuildInBoundsGEP2(
+                builder,
+                element_type,
+                llvm.LLVMGetParam(function, @intCast(input_index)),
+                &indices,
+                1,
+                "input.ptr",
+            );
+            input_value.* = llvm.LLVMBuildLoad2(builder, element_type, address, "input");
+        }
+        const step_values = try self.allocator.alloc(llvm.LLVMValueRef, fused.steps.len);
+        for (fused.steps, 0..) |step, step_index| {
+            if (step.sources.len == 0) return Error.InvalidKernel;
+            const completed = step_values[0..step_index];
+            const left = try fusedLlvmValue(step.sources[0], input_values, completed);
+            step_values[step_index] = switch (step.opcode) {
+                .identity => left,
+                .square => if (floating_point)
+                    llvm.LLVMBuildFMul(builder, left, left, "fused.square")
+                else
+                    llvm.LLVMBuildMul(builder, left, left, "fused.square"),
+                .add, .multiply => binary: {
+                    if (step.sources.len != 2) return Error.InvalidKernel;
+                    const right = try fusedLlvmValue(step.sources[1], input_values, completed);
+                    break :binary if (step.opcode == .add)
+                        if (floating_point)
+                            llvm.LLVMBuildFAdd(builder, left, right, "fused.add")
+                        else
+                            llvm.LLVMBuildAdd(builder, left, right, "fused.add")
+                    else if (floating_point)
+                        llvm.LLVMBuildFMul(builder, left, right, "fused.multiply")
+                    else
+                        llvm.LLVMBuildMul(builder, left, right, "fused.multiply");
+                },
+                else => return Error.InvalidKernel,
+            };
+        }
+        const output_pointer = llvm.LLVMGetParam(function, @intCast(kernel.inputs.len));
+        var output_indices = [_]llvm.LLVMValueRef{index};
+        const output_address = llvm.LLVMBuildInBoundsGEP2(builder, element_type, output_pointer, &output_indices, 1, "output.ptr");
+        _ = llvm.LLVMBuildStore(builder, step_values[step_values.len - 1], output_address);
+        const next = llvm.LLVMBuildAdd(builder, index, llvm.LLVMConstInt(i64_type, 1, 0), "next");
+        _ = llvm.LLVMBuildBr(builder, loop);
+        var incoming_values = [_]llvm.LLVMValueRef{ llvm.LLVMConstInt(i64_type, 0, 0), next };
+        var incoming_blocks = [_]llvm.LLVMBasicBlockRef{ entry, body };
+        llvm.LLVMAddIncoming(index, &incoming_values, &incoming_blocks, 2);
+        llvm.LLVMPositionBuilderAtEnd(builder, exit);
+        _ = llvm.LLVMBuildRetVoid(builder);
+    }
+
     fn llvmScalarType(self: *Backend, scalar: @import("../ast/ast.zig").ScalarType) llvm.LLVMTypeRef {
         return switch (scalar) {
             .f32 => llvm.LLVMFloatTypeInContext(self.context),
@@ -535,6 +635,17 @@ pub const Backend = struct {
         if (message != null) llvm.LLVMDisposeMessage(message);
     }
 };
+
+fn fusedLlvmValue(
+    source: GraphIR.FusedValueSource,
+    inputs: []const llvm.LLVMValueRef,
+    steps: []const llvm.LLVMValueRef,
+) Error!llvm.LLVMValueRef {
+    return switch (source) {
+        .input => |index| if (index < inputs.len) inputs[index] else Error.InvalidKernel,
+        .step => |index| if (index < steps.len) steps[index] else Error.InvalidKernel,
+    };
+}
 
 fn ensureNativeTargetInitialized() Error!void {
     while (!target_init_mutex.tryLock()) std.atomic.spinLoopHint();
@@ -637,5 +748,36 @@ test "LLVM backend emits and verifies matrix multiplication loops" {
     try testing.expect(std.mem.indexOf(u8, text, "inner.loop") != null);
     try testing.expect(std.mem.indexOf(u8, text, "fmul float") != null);
     try testing.expect(std.mem.indexOf(u8, text, "fadd float") != null);
+    try backend.optimize();
+}
+
+test "LLVM backend emits one loop for a fused add-square chain" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const inputs = [_]KernelIR.Parameter{
+        .{ .name = "a", .type = .{ .scalar = .f32, .container = .array }, .shape = .dynamic_array },
+        .{ .name = "b", .type = .{ .scalar = .f32, .container = .array }, .shape = .dynamic_array },
+    };
+    const add_sources = [_]GraphIR.FusedValueSource{ .{ .input = 0 }, .{ .input = 1 } };
+    const square_sources = [_]GraphIR.FusedValueSource{.{ .step = 0 }};
+    const steps = [_]GraphIR.FusedMapStep{
+        .{ .opcode = .add, .sources = &add_sources },
+        .{ .opcode = .square, .sources = &square_sources },
+    };
+    const kernels = [_]KernelIR.Kernel{.{
+        .name = "add__square__fused",
+        .kind = .fused_map,
+        .opcode = .fused,
+        .inputs = &inputs,
+        .output = .{ .name = "out", .type = .{ .scalar = .f32, .container = .array }, .shape = .dynamic_array },
+        .fused_map = .{ .steps = &steps },
+    }};
+    var backend = try Backend.init(allocator, "llvm_fused_test");
+    defer backend.deinit();
+    try backend.emit(.{ .kernels = &kernels });
+    const text = try backend.toString(allocator);
+    try testing.expect(std.mem.indexOf(u8, text, "fused.add") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "fused.square") != null);
     try backend.optimize();
 }
