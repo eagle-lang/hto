@@ -13,6 +13,7 @@ pub const Invocation = union(enum) {
     benchmark: Benchmark,
     benchmark_schedulers: Benchmark,
     calibrate: Benchmark,
+    study: Benchmark,
 
     pub const Run = struct {
         path: []const u8,
@@ -50,6 +51,9 @@ pub fn parse(args: []const []const u8) ParseError!Invocation {
         if (std.mem.eql(u8, args[1], "calibrate")) return .{
             .calibrate = .{ .path = args[2], .arguments = args[3..] },
         };
+        if (std.mem.eql(u8, args[1], "study")) return .{
+            .study = .{ .path = args[2], .arguments = args[3..] },
+        };
     }
     return ParseError.InvalidArguments;
 }
@@ -76,6 +80,8 @@ pub fn writeUsage(writer: *std.Io.Writer) std.Io.Writer.Error!void {
         \\                            Compare five CPU/Metal scheduling policies
         \\  hto calibrate <source.hto> [--sizes=N,...] [options]
         \\                            Fit CPU/Metal hardware cost coefficients
+        \\  hto study <source.hto> [--sizes=N,...] [options]
+        \\                            Run an aggregate five-policy size sweep
         \\  hto <source.hto>          Shorthand for `hto check`
         \\
     );
@@ -99,6 +105,8 @@ test "CLI parses check, inspect, and shorthand commands" {
     try testing.expectEqualStrings("--size=1024", schedulers.benchmark_schedulers.arguments[0]);
     const calibrate = try parse(&.{ "hto", "calibrate", "program.hto", "--sizes=1024,4096" });
     try testing.expectEqualStrings("--sizes=1024,4096", calibrate.calibrate.arguments[0]);
+    const study = try parse(&.{ "hto", "study", "program.hto", "--sizes=1024,4096" });
+    try testing.expectEqualStrings("--sizes=1024,4096", study.study.arguments[0]);
     const emit_llvm = try parse(&.{ "hto", "emit-llvm", "program.hto" });
     try testing.expectEqualStrings("program.hto", emit_llvm.emit_llvm);
     const emit_metal = try parse(&.{ "hto", "emit-metal", "program.hto" });

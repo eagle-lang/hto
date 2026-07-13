@@ -26,6 +26,14 @@ bool hto_metal_available(void) {
     return MTLCreateSystemDefaultDevice() != nil;
 }
 
+char *hto_metal_device_name(void) {
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (device == nil) return NULL;
+        return strdup((device.name ?: @"unknown Metal device").UTF8String);
+    }
+}
+
 void *hto_metal_session_create(const char *source, uint64_t *compilation_ns, char **error_message) {
     @autoreleasepool {
         uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);

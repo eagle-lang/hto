@@ -10,6 +10,10 @@ bool hto_metal_available(void) {
     return false;
 }
 
+char *hto_metal_device_name(void) {
+    return NULL;
+}
+
 void *hto_metal_session_create(
     const char *source,
     uint64_t *compilation_ns,

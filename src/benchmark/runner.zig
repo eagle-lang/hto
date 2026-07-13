@@ -382,7 +382,7 @@ fn runRounds(
     }
 }
 
-fn generateInputs(allocator: std.mem.Allocator, graph: GraphIR.ProgramIR, size: usize) ![]Cpu.Input {
+pub fn generateInputs(allocator: std.mem.Allocator, graph: GraphIR.ProgramIR, size: usize) ![]Cpu.Input {
     var inputs = try std.ArrayList(Cpu.Input).initCapacity(allocator, 0);
     var names = std.StringHashMap(void).init(allocator);
     defer names.deinit();

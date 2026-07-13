@@ -17,6 +17,7 @@ const SchedulerBenchmark = @import("./benchmark/schedulers.zig");
 const Calibration = @import("./calibration/runner.zig");
 const MetalCodegen = @import("./codegen/metal.zig");
 const MetalRuntime = @import("./runtime/metal.zig");
+const Study = @import("./study/runner.zig");
 
 const log = std.log.scoped(.root);
 
@@ -45,6 +46,7 @@ pub const scheduler = @import("./scheduler/scheduler.zig");
 pub const metal_codegen = @import("./codegen/metal.zig");
 pub const metal_runtime = @import("./runtime/metal.zig");
 pub const scheduled_runtime = @import("./runtime/scheduled.zig");
+pub const study = @import("./study/runner.zig");
 
 pub fn Run(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
@@ -75,6 +77,7 @@ pub fn Run(init: std.process.Init) !void {
         .benchmark => |value| value.path,
         .benchmark_schedulers => |value| value.path,
         .calibrate => |value| value.path,
+        .study => |value| value.path,
         .help => unreachable,
     };
     const source = try readFile(init.io, allocator, path);
@@ -393,6 +396,47 @@ pub fn Run(init: std.process.Init) !void {
                 );
             }
         },
+        .study => |study_invocation| {
+            const parsed = try Study.parseArguments(allocator, study_invocation.arguments);
+            const execution_graph = if (parsed.options.fusion) fused: {
+                const result = try Fusion.run(allocator, graph);
+                if (result.fused_groups == 0) return error.NoFusibleMapChains;
+                break :fused result.program;
+            } else graph;
+            const kernels = try KernelIR.lower(allocator, execution_graph);
+            var metal_source: std.Io.Writer.Allocating = .init(allocator);
+            try MetalCodegen.render(kernels, &metal_source.writer);
+            const compilation_start = std.Io.Clock.Timestamp.now(init.io, .awake);
+            const artifacts = try ArtifactBuilder.buildWithOptions(allocator, init.io, path, source, kernels, .{
+                .fusion_enabled = parsed.options.fusion,
+                .original_task_count = graph.tasks.len,
+                .executable_task_count = execution_graph.tasks.len,
+                .original_buffer_count = graph.buffers.len,
+                .executable_buffer_count = execution_graph.buffers.len,
+            });
+            const compilation_ns: u64 = @intCast(compilation_start.untilNow(init.io).raw.nanoseconds);
+            const result = try Study.run(
+                allocator,
+                init.io,
+                path,
+                execution_graph,
+                graph,
+                artifacts.library,
+                metal_source.written(),
+                artifacts.manifest,
+                compilation_ns,
+                parsed.options,
+            );
+            try stdout.interface.print(
+                \\Study complete
+                \\  directory: {s}
+                \\  summary:   {s}
+                \\  manifest:  {s}
+                \\  plot spec: {s}
+                \\  SVG chart: {s}
+                \\
+            , .{ result.directory, result.summary_csv_path, result.manifest_json_path, result.plot_spec_path, result.timing_svg_path });
+        },
         .help => unreachable,
     }
     try stdout.flush();
@@ -426,4 +470,5 @@ test {
     _ = metal_codegen;
     _ = metal_runtime;
     _ = scheduled_runtime;
+    _ = study;
 }

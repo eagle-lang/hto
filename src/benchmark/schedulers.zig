@@ -55,6 +55,8 @@ pub const NamedEffect = struct {
 
 pub const NamedPlan = struct {
     configuration: []const u8,
+    planning_ns: u64,
+    planning_sample_count: usize,
     estimated_total_ns: u64,
     device_switches: usize,
     assignments: []const Scheduler.Assignment,
@@ -97,7 +99,7 @@ pub fn run(
         calibration_sha256 = loaded.sha256;
         break :calibrated try Calibration.calibratedTaskCosts(allocator, graph, input_size, loaded.models);
     } else try Scheduler.estimateCosts(allocator, graph, input_size, cost_model);
-    const plans = try buildPlans(allocator, graph, costs);
+    const plans = try buildPlans(allocator, io, graph, costs, options.repetitions);
     var samples: [policies.len][]u64 = undefined;
     for (&samples) |*sample| sample.* = try allocator.alloc(u64, options.repetitions);
     var rows = try std.ArrayList(Row).initCapacity(
@@ -210,8 +212,10 @@ pub fn run(
 
 fn buildPlans(
     allocator: std.mem.Allocator,
+    io: std.Io,
     graph: GraphIR.ProgramIR,
     costs: []const Scheduler.TaskCost,
+    planning_repetitions: usize,
 ) ![]NamedPlan {
     const result = try allocator.alloc(NamedPlan, policies.len);
     for (policies, result) |policy, *named| {
@@ -221,12 +225,42 @@ fn buildPlans(
         });
         named.* = .{
             .configuration = @tagName(policy),
+            .planning_ns = try medianPlanningTime(allocator, io, graph, policy, costs, planning_repetitions),
+            .planning_sample_count = planning_repetitions,
             .estimated_total_ns = plan.estimated_total_ns,
             .device_switches = plan.device_switches,
             .assignments = plan.assignments,
         };
     }
     return result;
+}
+
+fn medianPlanningTime(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    graph: GraphIR.ProgramIR,
+    policy: Scheduler.Policy,
+    costs: []const Scheduler.TaskCost,
+    repetitions: usize,
+) !u64 {
+    const samples = try allocator.alloc(u64, repetitions);
+    for (samples) |*sample| {
+        var trial_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        const start = std.Io.Clock.Timestamp.now(io, .awake);
+        _ = try Scheduler.schedule(trial_arena.allocator(), graph, graph.pipelines[0], policy, costs, .{
+            .gpu_available = true,
+            .gpu_threshold_elements = 65_536,
+        });
+        sample.* = @intCast(start.untilNow(io).raw.nanoseconds);
+        trial_arena.deinit();
+    }
+    std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+    const middle = samples.len / 2;
+    return if (samples.len % 2 == 1)
+        samples[middle]
+    else
+        (samples[middle - 1] / 2) + (samples[middle] / 2) +
+            @as(u64, @intCast((samples[middle - 1] % 2 + samples[middle] % 2) / 2));
 }
 
 fn runRounds(

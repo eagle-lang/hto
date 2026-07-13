@@ -7,6 +7,7 @@ const Cpu = @import("cpu.zig");
 const log = std.log.scoped(.metal_runtime);
 
 extern fn hto_metal_available() bool;
+extern fn hto_metal_device_name() [*c]u8;
 extern fn hto_metal_session_create(source: [*:0]const u8, compilation_ns: *u64, error_message: *[*c]u8) ?*anyopaque;
 extern fn hto_metal_session_destroy(session: ?*anyopaque) void;
 extern fn hto_metal_buffer_create(
@@ -105,6 +106,13 @@ pub const Buffer = struct {
 
 pub fn available() bool {
     return hto_metal_available();
+}
+
+pub fn deviceName(allocator: std.mem.Allocator) ![]const u8 {
+    const name = hto_metal_device_name();
+    if (name == null) return allocator.dupe(u8, "unavailable");
+    defer hto_metal_error_free(name);
+    return allocator.dupe(u8, std.mem.span(name));
 }
 
 pub const Session = struct {
