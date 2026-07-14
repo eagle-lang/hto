@@ -28,12 +28,16 @@ pub const TaskDeclaration = struct {
     operations: []Operation,
 };
 
-/// The first language milestone supports linear pipelines. Graph IR stores
-/// explicit edges, so branching syntax can be added without changing schedulers.
+/// A pipeline contains one or more dependency chains. Multiple chains may
+/// share tasks to express fork/join DAGs while retaining concise arrow syntax.
 pub const PipelineDeclaration = struct {
     name: []const u8,
     span: Span,
-    steps: []NameRef,
+    chains: []const PipelineChain,
+};
+
+pub const PipelineChain = struct {
+    steps: []const NameRef,
 };
 
 pub const NameRef = struct {
@@ -76,6 +80,7 @@ pub const Operation = union(enum) {
     map: DataParallelOperation,
     reduce: DataParallelOperation,
     matmul: DataParallelOperation,
+    stencil: DataParallelOperation,
 };
 
 pub const DataParallelOperation = struct {

@@ -1,11 +1,12 @@
 const std = @import("std");
 const hto = @import("hto");
 
-const log = std.log.scoped(.main);
-
 pub fn main(init: std.process.Init) !void {
     hto.Run(init) catch |err| {
-        log.err("error = {s}\n", .{@errorName(err)});
-        std.process.exit(100);
+        var stderr_buffer: [1024]u8 = undefined;
+        var stderr = std.Io.File.stderr().writer(init.io, &stderr_buffer);
+        hto.cli.writeError(&stderr.interface, err) catch {};
+        stderr.flush() catch {};
+        std.process.exit(hto.cli.exitCode(err));
     };
 }

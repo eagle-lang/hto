@@ -1,0 +1,21 @@
+# Quantitative-finance example: element-wise position values followed by the
+# portfolio's aggregate marked-to-market value.
+
+task mark_positions(
+    quantities: array<f32>[assets],
+    prices: array<f32>[assets]
+) -> position_values: array<f32>[assets] @auto {
+    map multiply(quantities, prices) -> position_values;
+}
+
+task aggregate(
+    position_values: array<f32>[assets]
+) -> total_value: f32 @auto {
+    reduce sum(position_values) -> total_value;
+}
+
+task report(value: f32) @cpu {}
+
+pipeline portfolio_value {
+    mark_positions -> aggregate -> report
+}

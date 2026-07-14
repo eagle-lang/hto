@@ -1,0 +1,36 @@
+# Explicit DAG example. The `square_branch` and `copy_branch` tasks become
+# simultaneously ready after `seed`, then join by matching their output names
+# to the `combine` task's parameter names.
+
+task seed(
+    input: array<f32>[n]
+) -> base: array<f32>[n] @cpu {
+    map identity(input) -> base;
+}
+
+task square_branch(
+    base: array<f32>[n]
+) -> squared: array<f32>[n] @cpu {
+    map square(base) -> squared;
+}
+
+task copy_branch(
+    base: array<f32>[n]
+) -> copied: array<f32>[n] @gpu {
+    map identity(base) -> copied;
+}
+
+task combine(
+    squared: array<f32>[n],
+    copied: array<f32>[n]
+) -> output: array<f32>[n] @auto {
+    map add(squared, copied) -> output;
+}
+
+task save(output: array<f32>[n]) @cpu {}
+
+pipeline fork_join {
+    seed -> square_branch -> combine;
+    seed -> copy_branch -> combine;
+    combine -> save;
+}

@@ -5,6 +5,7 @@ const Llvm = @import("../runtime/llvm.zig");
 const Metal = @import("../runtime/metal.zig");
 const Scheduler = @import("../scheduler/scheduler.zig");
 const Statistics = @import("../benchmark/statistics.zig");
+const ShapeBindings = @import("../ir/shapes.zig");
 
 pub const Options = struct {
     sizes: []const usize,
@@ -25,6 +26,7 @@ pub const Row = struct {
     configuration: []const u8,
     input_count: usize,
     input_size: usize,
+    output_size: usize = 0,
     /// Regression axis for execution. Matmul records approximately 2MNK,
     /// while transfer regressions continue to use input bytes.
     work_units: u64 = 0,
@@ -38,6 +40,32 @@ pub const Row = struct {
     readback_ns: u64,
 };
 
+pub const MatrixShape = struct { m: u64, k: u64, n: u64 };
+
+pub const ShapeOptions = struct {
+    shapes: []const MatrixShape,
+    warmups: usize = 5,
+    repetitions: usize = 15,
+    seed: u64 = 0x48544f5f43414c53,
+};
+
+pub fn parseShapeArguments(allocator: std.mem.Allocator, arguments: []const []const u8) !ShapeOptions {
+    var options = ShapeOptions{ .shapes = &.{} };
+    for (arguments) |argument| {
+        if (optionValue(argument, "--shapes=")) |value| {
+            options.shapes = try parseMatrixShapes(allocator, value);
+        } else if (optionValue(argument, "--warmups=")) |value| {
+            options.warmups = try parseUnsigned(usize, value);
+        } else if (optionValue(argument, "--repetitions=")) |value| {
+            options.repetitions = try parseUnsigned(usize, value);
+        } else if (optionValue(argument, "--seed=")) |value| {
+            options.seed = try parseUnsigned(u64, value);
+        } else return error.UnknownCalibrationOption;
+    }
+    if (options.shapes.len < 2 or options.repetitions < 2) return error.InvalidCalibrationOptions;
+    return options;
+}
+
 pub const LinearFit = struct {
     intercept_ns: f64,
     ns_per_unit: f64,
@@ -49,6 +77,7 @@ pub const OperationModel = struct {
     task: []const u8,
     opcode: []const u8,
     execution_unit: []const u8 = "elements",
+    upload_aggregation: []const u8 = "per_input",
     cpu_execution: LinearFit,
     gpu_host_execution: LinearFit,
     gpu_device_execution: LinearFit,
@@ -70,12 +99,16 @@ const CalibrationDocument = struct {
     experiment: []const u8,
     source_path: []const u8,
     models: []OperationModel,
+    training_sizes: []usize = &.{},
+    training_shapes: []MatrixShape = &.{},
 };
 
 pub const LoadedModels = struct {
     source_path: []const u8,
     models: []const OperationModel,
     sha256: [64]u8,
+    training_sizes: []const usize,
+    training_shapes: []const MatrixShape,
 };
 
 const default_sizes = [_]usize{ 1_024, 4_096, 16_384, 65_536, 262_144, 1_048_576 };
@@ -174,6 +207,151 @@ pub fn run(
     return .{ .csv_path = csv_path, .json_path = json_path, .models = models };
 }
 
+pub fn runShapes(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    source_path: []const u8,
+    source_graph: GraphIR.ProgramIR,
+    library_path: []const u8,
+    metal_source: []const u8,
+    compilation_ns: u64,
+    options: ShapeOptions,
+) !Result {
+    if (!Metal.available()) return error.MetalUnavailable;
+    var llvm_session = try Llvm.Session.init(allocator, io, library_path);
+    defer llvm_session.deinit();
+    var metal_session = try Metal.Session.init(allocator, io, metal_source);
+    defer metal_session.deinit();
+    var rows = try std.ArrayList(Row).initCapacity(allocator, 0);
+    var rng = Statistics.Rng.init(options.seed);
+    for (options.shapes) |shape| {
+        var graph = try ShapeBindings.cloneProgram(allocator, source_graph);
+        const bindings = [_]ShapeBindings.Binding{
+            .{ .name = "m", .value = shape.m }, .{ .name = "k", .value = shape.k }, .{ .name = "n", .value = shape.n },
+        };
+        try ShapeBindings.bindProgram(&graph, &bindings);
+        for (graph.tasks) |task| for (task.operations) |operation| {
+            if (operation.kind != .matmul) return error.ShapeCalibrationRequiresMatmul;
+            try measureMatrixShape(allocator, io, graph, task, operation, shape, options, &llvm_session, &metal_session, &rng, &rows);
+        };
+    }
+    if (rows.items.len == 0) return error.NoExecutableOperations;
+    const models = try fitModels(allocator, source_graph, rows.items);
+    for (models) |*model| model.upload_aggregation = "combined_inputs";
+    const directory = try std.fs.path.join(allocator, &.{ "results", "calibration", std.fs.path.stem(source_path) });
+    try std.Io.Dir.cwd().createDirPath(io, directory);
+    const timestamp = std.Io.Clock.real.now(io).nanoseconds;
+    const csv_path = try std.fs.path.join(allocator, &.{ directory, try std.fmt.allocPrint(allocator, "shape-calibration-{d}.csv", .{timestamp}) });
+    const json_path = try std.fs.path.join(allocator, &.{ directory, try std.fmt.allocPrint(allocator, "shape-calibration-{d}.json", .{timestamp}) });
+    try writeCsv(allocator, io, csv_path, rows.items);
+    try writeShapeJson(allocator, io, json_path, source_path, options, compilation_ns, llvm_session.library_load_ns, metal_session.shader_compilation_ns, rows.items, models);
+    return .{ .csv_path = csv_path, .json_path = json_path, .models = models };
+}
+
+fn measureMatrixShape(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    graph: GraphIR.ProgramIR,
+    task: GraphIR.TaskIR,
+    operation: GraphIR.OperationIR,
+    shape: MatrixShape,
+    options: ShapeOptions,
+    llvm_session: *Llvm.Session,
+    metal_session: *Metal.Session,
+    rng: *Statistics.Rng,
+    rows: *std.ArrayList(Row),
+) !void {
+    const left_count = try std.math.mul(usize, @intCast(shape.m), @intCast(shape.k));
+    const right_count = try std.math.mul(usize, @intCast(shape.k), @intCast(shape.n));
+    const output_count = try std.math.mul(usize, @intCast(shape.m), @intCast(shape.n));
+    const total_input = try std.math.add(usize, left_count, right_count);
+    const work_units = shape.m *| shape.k *| shape.n *| 2;
+    const host_inputs = try allocator.alloc([]f32, 2);
+    host_inputs[0] = try generatedValues(allocator, left_count, 0);
+    host_inputs[1] = try generatedValues(allocator, right_count, 17);
+    const metal_inputs = try allocator.alloc(Metal.Buffer, 2);
+    for (host_inputs, metal_inputs) |input, *buffer| buffer.* = try metal_session.createBuffer(input, input.len);
+    defer for (metal_inputs) |*buffer| buffer.deinit();
+    var metal_output = try metal_session.createBuffer(null, output_count);
+    defer metal_output.deinit();
+    const dimensions = Cpu.MatmulDimensions{ .rows = @intCast(shape.m), .inner = @intCast(shape.k), .columns = @intCast(shape.n) };
+    const symbol = try allocator.dupeZ(u8, task.name);
+    for (0..options.warmups + options.repetitions) |round| {
+        const is_warmup = round < options.warmups;
+        const repetition = if (is_warmup) round else round - options.warmups;
+        var order = [_]Configuration{ .cpu_llvm, .gpu_metal };
+        if (rng.next() & 1 == 1) std.mem.swap(Configuration, &order[0], &order[1]);
+        for (order, 0..) |configuration, order_index| {
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena.deinit();
+            var row = Row{
+                .task = task.name,
+                .opcode = @tagName(operation.opcode),
+                .configuration = @tagName(configuration),
+                .input_count = 1,
+                .input_size = total_input,
+                .output_size = output_count,
+                .work_units = work_units,
+                .repetition = repetition,
+                .order_index = order_index,
+                .is_warmup = is_warmup,
+                .execution_ns = 0,
+                .gpu_device_ns = 0,
+                .upload_ns = 0,
+                .allocation_ns = 0,
+                .readback_ns = 0,
+            };
+            switch (configuration) {
+                .cpu_llvm => {
+                    const values = try makeValues(arena.allocator(), graph, operation, host_inputs);
+                    row.execution_ns = try llvm_session.runOperation(arena.allocator(), task.name, operation, values);
+                },
+                .gpu_metal => {
+                    const timing = try metal_session.runMatmulBuffers(symbol, metal_inputs[0], metal_inputs[1], metal_output, dimensions);
+                    row.execution_ns = timing.host_ns;
+                    row.gpu_device_ns = timing.gpu_ns;
+                    if (!is_warmup) {
+                        const upload_start = std.Io.Clock.Timestamp.now(io, .awake);
+                        var upload_left = try metal_session.createBuffer(host_inputs[0], left_count);
+                        var upload_right = try metal_session.createBuffer(host_inputs[1], right_count);
+                        row.upload_ns = elapsed(upload_start, io);
+                        upload_left.deinit();
+                        upload_right.deinit();
+                        const allocation_start = std.Io.Clock.Timestamp.now(io, .awake);
+                        var allocated = try metal_session.createBuffer(null, output_count);
+                        row.allocation_ns = elapsed(allocation_start, io);
+                        allocated.deinit();
+                        const readback = try arena.allocator().alloc(f32, output_count);
+                        const readback_start = std.Io.Clock.Timestamp.now(io, .awake);
+                        try metal_session.readBuffer(metal_output, readback);
+                        row.readback_ns = elapsed(readback_start, io);
+                    }
+                },
+            }
+            try rows.append(allocator, row);
+        }
+    }
+    var validation = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer validation.deinit();
+    const values = try makeValues(validation.allocator(), graph, operation, host_inputs);
+    _ = try llvm_session.runOperation(validation.allocator(), task.name, operation, values);
+    const gpu_output = try validation.allocator().alloc(f32, output_count);
+    try metal_session.readBuffer(metal_output, gpu_output);
+    const comparison = try Llvm.compare(
+        .{ .name = task.name, .value = values[@intCast(operation.output)] orelse return error.MissingValue },
+        .{ .name = task.name, .value = .{ .f32_array = gpu_output } },
+        1e-5,
+        1e-4,
+    );
+    if (!comparison.passed) return error.CorrectnessValidationFailed;
+}
+
+fn generatedValues(allocator: std.mem.Allocator, count: usize, offset: usize) ![]f32 {
+    const values = try allocator.alloc(f32, count);
+    for (values, 0..) |*value, index| value.* = @as(f32, @floatFromInt((index + offset) % 1024)) / 1024.0;
+    return values;
+}
+
 pub fn loadModels(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -198,6 +376,8 @@ pub fn loadModels(
         .source_path = document.source_path,
         .models = document.models,
         .sha256 = sha256(contents),
+        .training_sizes = document.training_sizes,
+        .training_shapes = document.training_shapes,
     };
 }
 
@@ -213,8 +393,6 @@ pub fn calibratedTaskCosts(
     const costs = try allocator.alloc(Scheduler.TaskCost, graph.tasks.len);
     const upload_fit = averageTransferFit(models, .upload);
     const readback_fit = averageTransferFit(models, .readback);
-    const element_bytes = std.math.mul(u64, @intCast(element_count), @sizeOf(f32)) catch
-        return error.CostOverflow;
     for (graph.tasks, costs) |task, *cost| {
         if (task.operations.len == 0) {
             const input_bytes = if (task.inputs.len == 0)
@@ -240,14 +418,27 @@ pub fn calibratedTaskCosts(
             Scheduler.operationWorkUnits(operation, @intCast(element_count))
         else
             @intCast(element_count);
-        const output_bytes: u64 = if (operation.kind == .reduce) @sizeOf(f32) else element_bytes;
-        const upload_one = evaluateFit(upload_fit, @floatFromInt(element_bytes));
-        const input_uploads = std.math.mul(u64, upload_one, @intCast(operation.inputs.len)) catch
-            return error.CostOverflow;
+        const output_bytes: u64 = if (operation.kind == .reduce)
+            @sizeOf(f32)
+        else
+            resolvedBufferByteCount(graph, operation.output, element_count);
+        var total_input_bytes: u64 = 0;
+        var per_input_uploads: u64 = 0;
+        for (operation.inputs) |input_id| {
+            const bytes = resolvedBufferByteCount(graph, input_id, element_count);
+            total_input_bytes = std.math.add(u64, total_input_bytes, bytes) catch return error.CostOverflow;
+            per_input_uploads = std.math.add(u64, per_input_uploads, evaluateFit(upload_fit, @floatFromInt(bytes))) catch
+                return error.CostOverflow;
+        }
+        const input_uploads = if (std.mem.eql(u8, model.upload_aggregation, "combined_inputs"))
+            evaluateFit(model.upload_per_byte, @floatFromInt(total_input_bytes))
+        else
+            per_input_uploads;
+        const task_elements = resolvedBufferElementCount(graph, operation.output) orelse @as(u64, @intCast(element_count));
         const allocation = evaluateFit(model.allocation_per_byte, @floatFromInt(output_bytes));
         cost.* = .{
             .task_id = task.id,
-            .element_count = element_count,
+            .element_count = task_elements,
             .cpu_ns = evaluateFit(model.cpu_execution, @floatFromInt(execution_units)),
             .gpu_ns = std.math.add(
                 u64,
@@ -256,7 +447,7 @@ pub fn calibratedTaskCosts(
             ) catch return error.CostOverflow,
             .transition_ns = input_uploads,
             .cpu_to_gpu_ns = input_uploads,
-            .gpu_to_cpu_ns = evaluateFit(readback_fit, @floatFromInt(element_bytes)),
+            .gpu_to_cpu_ns = evaluateFit(readback_fit, @floatFromInt(output_bytes)),
             .final_readback_ns = evaluateFit(model.readback_per_byte, @floatFromInt(output_bytes)),
             .calibrated = true,
             .resident_gpu_threshold_elements = model.resident_crossover_elements,
@@ -264,6 +455,47 @@ pub fn calibratedTaskCosts(
         };
     }
     return costs;
+}
+
+fn resolvedBufferByteCount(graph: GraphIR.ProgramIR, buffer_id: GraphIR.BufferId, fallback: usize) u64 {
+    const buffer = graph.bufferById(buffer_id);
+    const elements = resolvedBufferElementCount(graph, buffer_id) orelse @as(u64, @intCast(fallback));
+    const scalar = switch (buffer.type_expr) {
+        .scalar => |value| value,
+        .array => |child| switch (child.*) {
+            .scalar => |value| value,
+            else => return elements *| 4,
+        },
+        .matrix => |child| switch (child.*) {
+            .scalar => |value| value,
+            else => return elements *| 4,
+        },
+    };
+    const width: u64 = switch (scalar) {
+        .bool, .i8, .u8 => 1,
+        .i16, .u16, .f16 => 2,
+        .i32, .u32, .f32 => 4,
+        .i64, .u64, .f64, .string => 8,
+    };
+    return elements *| width;
+}
+
+fn resolvedBufferElementCount(graph: GraphIR.ProgramIR, buffer_id: GraphIR.BufferId) ?u64 {
+    return switch (graph.bufferById(buffer_id).shape) {
+        .scalar => 1,
+        .array => |dimension| switch (dimension) {
+            .constant => |value| value,
+            .symbolic => null,
+        },
+        .matrix => |matrix| switch (matrix.rows) {
+            .symbolic => null,
+            .constant => |rows| switch (matrix.columns) {
+                .constant => |columns| rows *| columns,
+                .symbolic => null,
+            },
+        },
+        .dynamic_array, .dynamic_matrix => null,
+    };
 }
 
 fn bufferByteCount(graph: GraphIR.ProgramIR, buffer_id: GraphIR.BufferId, element_count: usize) u64 {
@@ -553,7 +785,8 @@ fn fit(rows: []const Row, task: []const u8, metric: Metric) LinearFit {
 fn regressionUnits(row: Row, metric: Metric) u64 {
     return switch (metric) {
         .cpu, .gpu_host, .gpu_device, .cold_gpu => if (row.work_units == 0) row.input_size else row.work_units,
-        .upload, .allocation, .readback => row.input_size,
+        .upload => row.input_size,
+        .allocation, .readback => if (row.output_size == 0) row.input_size else row.output_size,
     };
 }
 
@@ -614,14 +847,15 @@ fn integerCubeRootCeil(value: u64) u64 {
 fn writeCsv(allocator: std.mem.Allocator, io: std.Io, path: []const u8, rows: []const Row) !void {
     var output: std.Io.Writer.Allocating = .init(allocator);
     try output.writer.writeAll(
-        "task,opcode,configuration,input_count,input_size,work_units,repetition,order_index,is_warmup,execution_ns,gpu_device_ns,upload_ns,allocation_ns,readback_ns\n",
+        "task,opcode,configuration,input_count,input_size,output_size,work_units,repetition,order_index,is_warmup,execution_ns,gpu_device_ns,upload_ns,allocation_ns,readback_ns\n",
     );
-    for (rows) |row| try output.writer.print("{s},{s},{s},{d},{d},{d},{d},{d},{s},{d},{d},{d},{d},{d}\n", .{
+    for (rows) |row| try output.writer.print("{s},{s},{s},{d},{d},{d},{d},{d},{d},{s},{d},{d},{d},{d},{d}\n", .{
         row.task,
         row.opcode,
         row.configuration,
         row.input_count,
         row.input_size,
+        row.output_size,
         row.work_units,
         row.repetition,
         row.order_index,
@@ -633,6 +867,57 @@ fn writeCsv(allocator: std.mem.Allocator, io: std.Io, path: []const u8, rows: []
         row.readback_ns,
     });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = output.written() });
+}
+
+fn writeShapeJson(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    source_path: []const u8,
+    options: ShapeOptions,
+    compilation_ns: u64,
+    library_load_ns: u64,
+    shader_compilation_ns: u64,
+    rows: []const Row,
+    models: []const OperationModel,
+) !void {
+    const value = .{
+        .schema_version = 1,
+        .experiment = "hardware_calibration",
+        .calibration_kind = "rectangular_matrix_shapes",
+        .source_path = source_path,
+        .training_shapes = options.shapes,
+        .options = options,
+        .compilation_ns = compilation_ns,
+        .library_load_ns = library_load_ns,
+        .shader_compilation_ns = shader_compilation_ns,
+        .methodology = .{
+            .training_data_only = true,
+            .evaluation_separation = "shape configurations in this file must be excluded from study-shapes evaluation",
+            .execution_regression = "CPU and GPU execution fitted against 2MKN operations",
+            .transfer_regression = "upload fitted against both input matrices; allocation and readback against MN output elements",
+            .randomization = "CPU and GPU order randomized within each shape and round",
+        },
+        .models = models,
+        .raw_measurements = rows,
+    };
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    try output.writer.print("{f}\n", .{std.json.fmt(value, .{ .whitespace = .indent_2 })});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = output.written() });
+}
+
+fn parseMatrixShapes(allocator: std.mem.Allocator, value: []const u8) ![]const MatrixShape {
+    var shapes = try std.ArrayList(MatrixShape).initCapacity(allocator, 0);
+    var items = std.mem.splitScalar(u8, value, ',');
+    while (items.next()) |item| {
+        var dimensions = std.mem.splitScalar(u8, item, 'x');
+        const m = try parseUnsigned(u64, dimensions.next() orelse return error.InvalidCalibrationOptions);
+        const k = try parseUnsigned(u64, dimensions.next() orelse return error.InvalidCalibrationOptions);
+        const n = try parseUnsigned(u64, dimensions.next() orelse return error.InvalidCalibrationOptions);
+        if (dimensions.next() != null or m == 0 or k == 0 or n == 0) return error.InvalidCalibrationOptions;
+        try shapes.append(allocator, .{ .m = m, .k = k, .n = n });
+    }
+    return shapes.toOwnedSlice(allocator);
 }
 
 fn writeJson(
@@ -651,6 +936,7 @@ fn writeJson(
         .schema_version = 1,
         .experiment = "hardware_calibration",
         .source_path = source_path,
+        .training_sizes = options.sizes,
         .options = options,
         .compilation_ns = compilation_ns,
         .library_load_ns = library_load_ns,
@@ -716,6 +1002,17 @@ test "calibration options parse an explicit size training set" {
     try std.testing.expectEqual(@as(usize, 3), parsed.options.warmups);
     try std.testing.expectEqual(@as(usize, 10), parsed.options.repetitions);
     try std.testing.expectEqual(@as(u64, 42), parsed.options.seed);
+}
+
+test "shape calibration parses rectangular training configurations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const options = try parseShapeArguments(arena.allocator(), &.{
+        "--shapes=16x32x8,32x16x64", "--repetitions=2", "--seed=42",
+    });
+    try std.testing.expectEqual(@as(usize, 2), options.shapes.len);
+    try std.testing.expectEqual(@as(u64, 32), options.shapes[0].k);
+    try std.testing.expectEqual(@as(u64, 64), options.shapes[1].n);
 }
 
 test "linear fitting recovers known coefficients and crossover" {

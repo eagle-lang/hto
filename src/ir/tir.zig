@@ -5,8 +5,8 @@ pub const TaskId = u32;
 pub const BufferId = u32;
 const unbound_buffer = std.math.maxInt(BufferId);
 
-pub const OperationKind = enum { map, reduce, matmul, fused_map };
-pub const Opcode = enum { identity, square, add, multiply, sum, matmul, fused };
+pub const OperationKind = enum { map, reduce, matmul, stencil, fused_map };
+pub const Opcode = enum { identity, square, add, multiply, sum, matmul, box_blur_3x3, fused };
 
 pub const FusedValueSource = union(enum) {
     input: u32,
@@ -34,6 +34,7 @@ pub const OperationIR = struct {
     inputs: []BufferId,
     output: BufferId,
     matmul_shape: ?MatmulShape = null,
+    stencil_shape: ?Ast.MatrixShape = null,
     fused_map: ?FusedMap = null,
 };
 
@@ -101,6 +102,9 @@ pub const LowerError = error{
     MissingProducerOutput,
     MissingConsumerInput,
     MultipleIncomingEdges,
+    AmbiguousIncomingEdge,
+    DuplicateDependency,
+    CyclicPipeline,
     InvalidOperation,
     TooManyTasks,
     TooManyBuffers,
@@ -160,7 +164,7 @@ pub const Builder = struct {
                 try pipeline_names.put(pipeline.name, {});
                 try pipelines.append(
                     self.allocator,
-                    try self.lowerPipeline(pipeline, &task_ids, tasks.items),
+                    try self.lowerPipeline(pipeline, &task_ids, tasks.items, task_declarations.items),
                 );
             },
         };
@@ -211,34 +215,64 @@ pub const Builder = struct {
         pipeline: Ast.PipelineDeclaration,
         task_ids: *const std.StringHashMap(TaskId),
         tasks: []TaskIR,
+        declarations: []const *const Ast.TaskDeclaration,
     ) LowerError!PipelineIR {
-        var ids = try std.ArrayList(TaskId).initCapacity(self.allocator, pipeline.steps.len);
-        var dependencies = try std.ArrayList(Dependency).initCapacity(
-            self.allocator,
-            if (pipeline.steps.len == 0) 0 else pipeline.steps.len - 1,
-        );
+        var ids = try std.ArrayList(TaskId).initCapacity(self.allocator, 0);
+        var dependencies = try std.ArrayList(Dependency).initCapacity(self.allocator, 0);
         var seen = std.AutoHashMap(TaskId, void).init(self.allocator);
         defer seen.deinit();
 
-        for (pipeline.steps) |step| {
+        for (pipeline.chains) |chain| for (chain.steps) |step| {
             const id = task_ids.get(step.name) orelse return LowerError.UndefinedTask;
-            if (seen.contains(id)) return LowerError.RepeatedPipelineTask;
-            try seen.put(id, {});
-            try ids.append(self.allocator, id);
+            if (!seen.contains(id)) {
+                try seen.put(id, {});
+                try ids.append(self.allocator, id);
+            }
+        };
+
+        for (pipeline.chains) |chain| {
+            if (chain.steps.len < 2) continue;
+            for (chain.steps[0 .. chain.steps.len - 1], chain.steps[1..]) |from, to| {
+                const predecessor = task_ids.get(from.name) orelse return LowerError.UndefinedTask;
+                const successor = task_ids.get(to.name) orelse return LowerError.UndefinedTask;
+                for (dependencies.items) |dependency| {
+                    if (dependency.predecessor == predecessor and dependency.successor == successor)
+                        return LowerError.DuplicateDependency;
+                }
+                const buffer = tasks[@intCast(predecessor)].output orelse return LowerError.MissingProducerOutput;
+                const successor_inputs = tasks[@intCast(successor)].inputs;
+                var matching_index: ?usize = null;
+                var unbound_count: usize = 0;
+                const output_name = (declarations[@intCast(predecessor)].output orelse
+                    return LowerError.MissingProducerOutput).name;
+
+                // Prefer an unbound parameter with the same source-level name.
+                for (successor_inputs, 0..) |input, index| {
+                    if (input != unbound_buffer) continue;
+                    unbound_count += 1;
+                    if (std.mem.eql(u8, declarations[@intCast(successor)].params[index].name, output_name))
+                        matching_index = index;
+                }
+                if (unbound_count == 0) return LowerError.MultipleIncomingEdges;
+                if (matching_index == null) {
+                    if (unbound_count != 1) return LowerError.AmbiguousIncomingEdge;
+                    for (successor_inputs, 0..) |input, index| {
+                        if (input == unbound_buffer) {
+                            matching_index = index;
+                            break;
+                        }
+                    }
+                }
+                successor_inputs[matching_index.?] = buffer;
+                try dependencies.append(self.allocator, .{
+                    .predecessor = predecessor,
+                    .successor = successor,
+                    .buffer = buffer,
+                });
+            }
         }
 
-        for (ids.items[0 .. ids.items.len - 1], ids.items[1..]) |predecessor, successor| {
-            const buffer = tasks[@intCast(predecessor)].output orelse return LowerError.MissingProducerOutput;
-            const successor_inputs = tasks[@intCast(successor)].inputs;
-            if (successor_inputs.len == 0) return LowerError.MissingConsumerInput;
-            if (successor_inputs[0] != unbound_buffer) return LowerError.MultipleIncomingEdges;
-            successor_inputs[0] = buffer;
-            try dependencies.append(self.allocator, .{
-                .predecessor = predecessor,
-                .successor = successor,
-                .buffer = buffer,
-            });
-        }
+        try validateAcyclic(self.allocator, ids.items, dependencies.items);
 
         return .{
             .name = pipeline.name,
@@ -254,6 +288,7 @@ pub const Builder = struct {
                 .map => |map| .{ map, .map },
                 .reduce => |reduce| .{ reduce, .reduce },
                 .matmul => |matmul| .{ matmul, .matmul },
+                .stencil => |stencil| .{ stencil, .stencil },
             };
             var inputs = try std.ArrayList(BufferId).initCapacity(self.allocator, data_operation.inputs.len);
             for (data_operation.inputs) |input| {
@@ -266,6 +301,7 @@ pub const Builder = struct {
                 .inputs = try inputs.toOwnedSlice(self.allocator),
                 .output = task_ir.output orelse return LowerError.InvalidOperation,
                 .matmul_shape = if (kind == .matmul) try matmulShape(task, data_operation) else null,
+                .stencil_shape = if (kind == .stencil) try stencilShape(task, data_operation) else null,
             });
         }
         return operations.toOwnedSlice(self.allocator);
@@ -313,6 +349,15 @@ fn matmulShape(task: Ast.TaskDeclaration, operation: Ast.DataParallelOperation) 
     return .{ .rows = left.rows, .inner = left.columns, .columns = right.columns };
 }
 
+fn stencilShape(task: Ast.TaskDeclaration, operation: Ast.DataParallelOperation) LowerError!Ast.MatrixShape {
+    if (operation.inputs.len != 1) return LowerError.InvalidOperation;
+    const index = parameterIndex(task.params, operation.inputs[0].name) orelse return LowerError.InvalidOperation;
+    return switch (task.params[index].shape) {
+        .matrix => |shape| shape,
+        else => LowerError.InvalidOperation,
+    };
+}
+
 fn dimensionEql(left: Ast.Dimension, right: Ast.Dimension) bool {
     return switch (left) {
         .constant => |value| switch (right) {
@@ -331,6 +376,47 @@ fn parseOpcode(name: []const u8) ?Opcode {
         if (std.mem.eql(u8, name, @tagName(opcode))) return opcode;
     }
     return null;
+}
+
+fn validateAcyclic(
+    allocator: std.mem.Allocator,
+    task_ids: []TaskId,
+    dependencies: []const Dependency,
+) LowerError!void {
+    var positions = std.AutoHashMap(TaskId, usize).init(allocator);
+    defer positions.deinit();
+    for (task_ids, 0..) |task_id, index| try positions.put(task_id, index);
+    const indegrees = try allocator.alloc(usize, task_ids.len);
+    defer allocator.free(indegrees);
+    @memset(indegrees, 0);
+    const removed = try allocator.alloc(bool, task_ids.len);
+    defer allocator.free(removed);
+    @memset(removed, false);
+    const topological = try allocator.alloc(TaskId, task_ids.len);
+    defer allocator.free(topological);
+    for (dependencies) |dependency| {
+        const successor = positions.get(dependency.successor) orelse return LowerError.UndefinedTask;
+        indegrees[successor] += 1;
+    }
+    var completed: usize = 0;
+    while (completed < task_ids.len) {
+        var progress = false;
+        for (task_ids, 0..) |task_id, index| {
+            if (removed[index] or indegrees[index] != 0) continue;
+            removed[index] = true;
+            topological[completed] = task_id;
+            completed += 1;
+            progress = true;
+            for (dependencies) |dependency| {
+                if (dependency.predecessor != task_id) continue;
+                const successor = positions.get(dependency.successor) orelse return LowerError.UndefinedTask;
+                if (indegrees[successor] == 0) return LowerError.CyclicPipeline;
+                indegrees[successor] -= 1;
+            }
+        }
+        if (!progress) return LowerError.CyclicPipeline;
+    }
+    @memcpy(task_ids, topological);
 }
 
 const testing = std.testing;
@@ -363,6 +449,43 @@ test "Graph IR carries buffers across dependency edges" {
     try testing.expectEqual(ir.tasks[0].output.?, first_edge.buffer);
     try testing.expectEqual(first_edge.buffer, ir.tasks[1].inputs[0]);
     try testing.expectEqual(@as(usize, 1), ir.bufferById(first_edge.buffer).consumers.len);
+}
+
+test "Graph IR lowers an explicit fork join pipeline" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const program = try parseForTest(
+        allocator,
+        "task seed(input: array<f32>[n]) -> base: array<f32>[n] { map identity(input) -> base; } " ++
+            "task left(base: array<f32>[n]) -> left: array<f32>[n] { map square(base) -> left; } " ++
+            "task right(base: array<f32>[n]) -> right: array<f32>[n] { map identity(base) -> right; } " ++
+            "task join(left: array<f32>[n], right: array<f32>[n]) -> joined: array<f32>[n] { map add(left,right) -> joined; } " ++
+            "task save(joined: array<f32>[n]) {} " ++
+            "pipeline p { seed -> left -> join; seed -> right -> join; join -> save; }",
+    );
+    var builder = Builder.init(allocator);
+    const ir = try builder.lowerProgram(program);
+    try testing.expectEqual(@as(usize, 5), ir.pipelines[0].tasks.len);
+    try testing.expectEqual(@as(usize, 5), ir.pipelines[0].dependencies.len);
+    try testing.expectEqualSlices(TaskId, &.{ 0, 1, 2, 3, 4 }, ir.pipelines[0].tasks);
+    try testing.expectEqual(ir.tasks[1].output.?, ir.tasks[3].inputs[0]);
+    try testing.expectEqual(ir.tasks[2].output.?, ir.tasks[3].inputs[1]);
+    try testing.expectEqual(@as(usize, 2), ir.bufferById(ir.tasks[0].output.?).consumers.len);
+}
+
+test "Graph IR rejects cyclic pipeline chains" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const program = try parseForTest(
+        allocator,
+        "task a(from_b: array<f32>) -> from_a: array<f32> { map identity(from_b) -> from_a; } " ++
+            "task b(from_a: array<f32>) -> from_b: array<f32> { map identity(from_a) -> from_b; } " ++
+            "pipeline p { a -> b; b -> a; }",
+    );
+    var builder = Builder.init(allocator);
+    try testing.expectError(LowerError.CyclicPipeline, builder.lowerProgram(program));
 }
 
 test "Graph IR creates external buffers for unbound parameters" {

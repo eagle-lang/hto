@@ -6,6 +6,12 @@ const Cpu = @import("cpu.zig");
 
 const log = std.log.scoped(.metal_runtime);
 
+extern fn hto_completion_hub_create() ?*anyopaque;
+extern fn hto_completion_hub_destroy(hub: ?*anyopaque) void;
+extern fn hto_completion_hub_notify(hub: ?*anyopaque) void;
+extern fn hto_completion_hub_snapshot(hub: ?*anyopaque) u64;
+extern fn hto_completion_hub_wait_change(hub: ?*anyopaque, observed_epoch: u64) u64;
+
 extern fn hto_metal_available() bool;
 extern fn hto_metal_device_name() [*c]u8;
 extern fn hto_metal_session_create(source: [*:0]const u8, compilation_ns: *u64, error_message: *[*c]u8) ?*anyopaque;
@@ -46,6 +52,52 @@ extern fn hto_metal_run_matmul_buffers(
     gpu_ns: *u64,
     error_message: *[*c]u8,
 ) c_int;
+extern fn hto_metal_run_stencil_buffer(
+    session: ?*anyopaque,
+    kernel_name: [*:0]const u8,
+    input: ?*anyopaque,
+    output: ?*anyopaque,
+    rows: usize,
+    columns: usize,
+    gpu_ns: *u64,
+    error_message: *[*c]u8,
+) c_int;
+extern fn hto_metal_submit_buffers(
+    session: ?*anyopaque,
+    kernel_name: [*:0]const u8,
+    inputs: [*]const ?*anyopaque,
+    input_count: usize,
+    output: ?*anyopaque,
+    length: usize,
+    reduction: bool,
+    completion_hub: ?*anyopaque,
+    error_message: *[*c]u8,
+) ?*anyopaque;
+extern fn hto_metal_submit_matmul_buffers(
+    session: ?*anyopaque,
+    kernel_name: [*:0]const u8,
+    left: ?*anyopaque,
+    right: ?*anyopaque,
+    output: ?*anyopaque,
+    rows: usize,
+    inner: usize,
+    columns: usize,
+    completion_hub: ?*anyopaque,
+    error_message: *[*c]u8,
+) ?*anyopaque;
+extern fn hto_metal_submit_stencil_buffer(
+    session: ?*anyopaque,
+    kernel_name: [*:0]const u8,
+    input: ?*anyopaque,
+    output: ?*anyopaque,
+    rows: usize,
+    columns: usize,
+    completion_hub: ?*anyopaque,
+    error_message: *[*c]u8,
+) ?*anyopaque;
+extern fn hto_metal_command_wait(command: ?*anyopaque, gpu_ns: *u64, error_message: *[*c]u8) c_int;
+extern fn hto_metal_command_completed(command: ?*anyopaque) bool;
+extern fn hto_metal_command_destroy(command: ?*anyopaque) void;
 extern fn hto_metal_error_free(message: [*c]u8) void;
 
 pub const TaskTiming = struct {
@@ -70,6 +122,65 @@ pub const KernelExecution = struct {
 pub const Timing = struct {
     host_ns: u64,
     gpu_ns: u64,
+};
+
+pub const Completion = struct {
+    wait_ns: u64,
+    gpu_ns: u64,
+};
+
+/// Native condition variable shared by CPU workers and Metal completion
+/// handlers. Its monotonically increasing epoch prevents lost wakeups.
+pub const CompletionHub = struct {
+    handle: ?*anyopaque,
+
+    pub fn init() Error!CompletionHub {
+        return .{ .handle = hto_completion_hub_create() orelse return Error.OutOfMemory };
+    }
+
+    pub fn deinit(self: *CompletionHub) void {
+        hto_completion_hub_destroy(self.handle);
+        self.handle = null;
+    }
+
+    pub fn notify(self: *CompletionHub) void {
+        hto_completion_hub_notify(self.handle);
+    }
+
+    pub fn snapshot(self: *CompletionHub) u64 {
+        return hto_completion_hub_snapshot(self.handle);
+    }
+
+    pub fn waitForChange(self: *CompletionHub, observed_epoch: u64) u64 {
+        return hto_completion_hub_wait_change(self.handle, observed_epoch);
+    }
+};
+
+/// Retains a committed MTLCommandBuffer. Submission and completion are split
+/// so the runtime can make progress on independent CPU work before waiting.
+pub const Command = struct {
+    handle: ?*anyopaque,
+    io: std.Io,
+
+    pub fn isCompleted(self: *const Command) bool {
+        return self.handle != null and hto_metal_command_completed(self.handle);
+    }
+
+    pub fn wait(self: *Command) Error!Completion {
+        var gpu_ns: u64 = 0;
+        var error_message: [*c]u8 = null;
+        const start = std.Io.Clock.Timestamp.now(self.io, .awake);
+        if (hto_metal_command_wait(self.handle, &gpu_ns, &error_message) != 0) {
+            logMetalError("Metal asynchronous command failed", error_message);
+            return Error.ExecutionFailed;
+        }
+        return .{ .wait_ns = @intCast(start.untilNow(self.io).raw.nanoseconds), .gpu_ns = gpu_ns };
+    }
+
+    pub fn deinit(self: *Command) void {
+        if (self.handle) |handle| hto_metal_command_destroy(handle);
+        self.handle = null;
+    }
 };
 
 pub const Error = error{
@@ -260,6 +371,41 @@ pub const Session = struct {
         return .{ .host_ns = host_ns, .gpu_ns = gpu_ns };
     }
 
+    pub fn submitBuffers(
+        self: *Session,
+        allocator: std.mem.Allocator,
+        symbol: [:0]const u8,
+        inputs: []const Buffer,
+        output: Buffer,
+        length: usize,
+        reduction: bool,
+        completion_hub: ?*CompletionHub,
+    ) Error!Command {
+        const handles = try allocator.alloc(?*anyopaque, inputs.len);
+        for (inputs, handles) |input, *handle| {
+            if (input.element_count < length or input.scalar != output.scalar) return Error.MismatchedLengths;
+            handle.* = input.handle;
+        }
+        const expected_output_length: usize = if (reduction) 1 else length;
+        if (output.element_count < expected_output_length) return Error.MismatchedLengths;
+        var error_message: [*c]u8 = null;
+        const handle = hto_metal_submit_buffers(
+            self.handle,
+            symbol.ptr,
+            handles.ptr,
+            handles.len,
+            output.handle,
+            length,
+            reduction,
+            if (completion_hub) |hub| hub.handle else null,
+            &error_message,
+        ) orelse {
+            logMetalError("Metal asynchronous submission failed", error_message);
+            return Error.ExecutionFailed;
+        };
+        return .{ .handle = handle, .io = self.io };
+    }
+
     pub fn runMatmulBuffers(
         self: *Session,
         symbol: [:0]const u8,
@@ -295,6 +441,92 @@ pub const Session = struct {
             return Error.ExecutionFailed;
         }
         return .{ .host_ns = host_ns, .gpu_ns = gpu_ns };
+    }
+
+    pub fn submitMatmulBuffers(
+        self: *Session,
+        symbol: [:0]const u8,
+        left: Buffer,
+        right: Buffer,
+        output: Buffer,
+        dimensions: Cpu.MatmulDimensions,
+        completion_hub: ?*CompletionHub,
+    ) Error!Command {
+        if (left.scalar != right.scalar or left.scalar != output.scalar) return Error.UnsupportedType;
+        var error_message: [*c]u8 = null;
+        const handle = hto_metal_submit_matmul_buffers(
+            self.handle,
+            symbol.ptr,
+            left.handle,
+            right.handle,
+            output.handle,
+            dimensions.rows,
+            dimensions.inner,
+            dimensions.columns,
+            if (completion_hub) |hub| hub.handle else null,
+            &error_message,
+        ) orelse {
+            logMetalError("Metal asynchronous matrix submission failed", error_message);
+            return Error.ExecutionFailed;
+        };
+        return .{ .handle = handle, .io = self.io };
+    }
+
+    pub fn runStencilBuffer(
+        self: *Session,
+        symbol: [:0]const u8,
+        input: Buffer,
+        output: Buffer,
+        dimensions: Cpu.MatrixDimensions,
+    ) Error!Timing {
+        if (input.scalar != .f32 or output.scalar != .f32 or
+            input.element_count != dimensions.rows * dimensions.columns or
+            output.element_count != input.element_count) return Error.MismatchedLengths;
+        var gpu_ns: u64 = 0;
+        var error_message: [*c]u8 = null;
+        const start = std.Io.Clock.Timestamp.now(self.io, .awake);
+        const status = hto_metal_run_stencil_buffer(
+            self.handle,
+            symbol.ptr,
+            input.handle,
+            output.handle,
+            dimensions.rows,
+            dimensions.columns,
+            &gpu_ns,
+            &error_message,
+        );
+        const host_ns: u64 = @intCast(start.untilNow(self.io).raw.nanoseconds);
+        if (status != 0) {
+            logMetalError("Metal stencil execution failed", error_message);
+            return Error.ExecutionFailed;
+        }
+        return .{ .host_ns = host_ns, .gpu_ns = gpu_ns };
+    }
+
+    pub fn submitStencilBuffer(
+        self: *Session,
+        symbol: [:0]const u8,
+        input: Buffer,
+        output: Buffer,
+        dimensions: Cpu.MatrixDimensions,
+        completion_hub: ?*CompletionHub,
+    ) Error!Command {
+        if (input.scalar != .f32 or output.scalar != .f32) return Error.UnsupportedType;
+        var error_message: [*c]u8 = null;
+        const handle = hto_metal_submit_stencil_buffer(
+            self.handle,
+            symbol.ptr,
+            input.handle,
+            output.handle,
+            dimensions.rows,
+            dimensions.columns,
+            if (completion_hub) |hub| hub.handle else null,
+            &error_message,
+        ) orelse {
+            logMetalError("Metal asynchronous stencil submission failed", error_message);
+            return Error.ExecutionFailed;
+        };
+        return .{ .handle = handle, .io = self.io };
     }
 
     pub fn run(
@@ -379,6 +611,10 @@ pub const Session = struct {
             try Cpu.resolveMatmulDimensions(operation, values)
         else
             null;
+        const stencil_dimensions = if (operation.kind == .stencil)
+            try Cpu.resolveStencilDimensions(operation, first_length)
+        else
+            null;
         const output_length: usize = if (operation.kind == .reduce)
             1
         else if (dimensions) |resolved|
@@ -389,6 +625,8 @@ pub const Session = struct {
         defer output_buffer.deinit();
         const timing = if (dimensions) |resolved|
             try self.runMatmulBuffers(symbol, input_buffers[0], input_buffers[1], output_buffer, resolved)
+        else if (stencil_dimensions) |resolved|
+            try self.runStencilBuffer(symbol, input_buffers[0], output_buffer, resolved)
         else
             try self.runBuffers(
                 allocator,

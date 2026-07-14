@@ -1,0 +1,22 @@
+# SAXPY-style pipeline expressed with portable element-wise primitives.
+# `scale` is an array so every backend retains the same restricted kernel ABI.
+
+task scale(
+    x: array<f32>[n],
+    alpha: array<f32>[n]
+) -> scaled: array<f32>[n] @auto {
+    map multiply(x, alpha) -> scaled;
+}
+
+task accumulate(
+    scaled: array<f32>[n],
+    y: array<f32>[n]
+) -> output: array<f32>[n] @auto {
+    map add(scaled, y) -> output;
+}
+
+task save(result: array<f32>[n]) @cpu {}
+
+pipeline saxpy_pipeline {
+    scale -> accumulate -> save
+}

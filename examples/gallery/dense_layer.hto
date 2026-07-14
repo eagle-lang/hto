@@ -1,0 +1,22 @@
+# Machine-learning inference example: a dense linear layer with a pre-expanded
+# bias matrix. Rectangular symbols exercise HTO's general matrix shape system.
+
+task project(
+    activations: matrix<f32>[m, k],
+    weights: matrix<f32>[k, n]
+) -> projected: matrix<f32>[m, n] @auto {
+    matmul(activations, weights) -> projected;
+}
+
+task add_bias(
+    projected: matrix<f32>[m, n],
+    bias: matrix<f32>[m, n]
+) -> output: matrix<f32>[m, n] @auto {
+    map add(projected, bias) -> output;
+}
+
+task consume(values: matrix<f32>[m, n]) @cpu {}
+
+pipeline dense_layer {
+    project -> add_bias -> consume
+}

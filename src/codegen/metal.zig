@@ -15,6 +15,7 @@ pub fn render(program: KernelIR.Program, writer: *std.Io.Writer) !void {
             .map => try renderMap(kernel, writer),
             .reduce => try renderReduction(kernel, writer),
             .matmul => try renderMatmul(kernel, writer),
+            .stencil => try renderStencil(kernel, writer),
             .fused_map => try renderFusedMap(kernel, writer),
         }
         try writer.writeAll("\n");
@@ -39,11 +40,40 @@ fn renderMap(kernel: KernelIR.Kernel, writer: *std.Io.Writer) !void {
         .square => try writer.print("{s}[index] * {s}[index]", .{ kernel.inputs[0].name, kernel.inputs[0].name }),
         .add => try writer.print("{s}[index] + {s}[index]", .{ kernel.inputs[0].name, kernel.inputs[1].name }),
         .multiply => try writer.print("{s}[index] * {s}[index]", .{ kernel.inputs[0].name, kernel.inputs[1].name }),
-        .sum => return error.InvalidMetalKernel,
+        .sum, .box_blur_3x3 => return error.InvalidMetalKernel,
         .matmul => return error.InvalidMetalKernel,
         .fused => return error.InvalidMetalKernel,
     }
     try writer.writeAll(";\n}\n");
+}
+
+fn renderStencil(kernel: KernelIR.Kernel, writer: *std.Io.Writer) !void {
+    if (kernel.opcode != .box_blur_3x3 or kernel.inputs.len != 1 or
+        kernel.inputs[0].type.container != .matrix or kernel.output.type.container != .matrix or
+        kernel.inputs[0].type.scalar != .f32 or kernel.output.type.scalar != .f32)
+        return error.InvalidMetalKernel;
+    try writer.print(
+        \\kernel void {s}(
+        \\    device const float* {s} [[buffer(0)]],
+        \\    device float* {s} [[buffer(1)]],
+        \\    constant ulong& rows [[buffer(2)]],
+        \\    constant ulong& columns [[buffer(3)]],
+        \\    uint2 position [[thread_position_in_grid]]) {{
+        \\    const long column = position.x;
+        \\    const long row = position.y;
+        \\    if (row >= long(rows) || column >= long(columns)) return;
+        \\    float total = 0.0f;
+        \\    for (long dy = -1; dy <= 1; ++dy) {{
+        \\        for (long dx = -1; dx <= 1; ++dx) {{
+        \\            const ulong y = ulong(clamp(row + dy, 0l, long(rows) - 1));
+        \\            const ulong x = ulong(clamp(column + dx, 0l, long(columns) - 1));
+        \\            total += {s}[y * columns + x];
+        \\        }}
+        \\    }}
+        \\    {s}[ulong(row) * columns + ulong(column)] = total / 9.0f;
+        \\}}
+        \\
+    , .{ kernel.name, kernel.inputs[0].name, kernel.output.name, kernel.inputs[0].name, kernel.output.name });
 }
 
 fn renderFusedMap(kernel: KernelIR.Kernel, writer: *std.Io.Writer) !void {

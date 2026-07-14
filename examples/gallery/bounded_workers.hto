@@ -1,0 +1,31 @@
+# Four CPU branches become ready together. Run with `--workers=1` or
+# `--workers=2` to demonstrate bounded-pool backpressure.
+
+task seed(input: array<f32>[n]) -> base: array<f32>[n] @cpu {
+    map identity(input) -> base;
+}
+
+task branch_a(base: array<f32>[n]) -> a: array<f32>[n] @cpu {
+    map square(base) -> a;
+}
+
+task branch_b(base: array<f32>[n]) -> b: array<f32>[n] @cpu {
+    map square(base) -> b;
+}
+
+task branch_c(base: array<f32>[n]) -> c: array<f32>[n] @cpu {
+    map square(base) -> c;
+}
+
+task branch_d(base: array<f32>[n]) -> d: array<f32>[n] @cpu {
+    map square(base) -> d;
+}
+
+task save(a: array<f32>[n]) @cpu {}
+
+pipeline bounded_workers {
+    seed -> branch_a -> save;
+    seed -> branch_b;
+    seed -> branch_c;
+    seed -> branch_d;
+}

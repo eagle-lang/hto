@@ -49,6 +49,7 @@ const ReduceU32Fn = *const fn ([*]const u32, *u32, u64) callconv(.c) void;
 const MatmulF32Fn = *const fn ([*]const f32, [*]const f32, [*]f32, u64, u64, u64) callconv(.c) void;
 const MatmulI32Fn = *const fn ([*]const i32, [*]const i32, [*]i32, u64, u64, u64) callconv(.c) void;
 const MatmulU32Fn = *const fn ([*]const u32, [*]const u32, [*]u32, u64, u64, u64) callconv(.c) void;
+const StencilF32Fn = *const fn ([*]const f32, [*]f32, u64, u64) callconv(.c) void;
 
 /// A reusable loaded library. Benchmarks keep one session alive across warm-up
 /// and measured trials so dynamic loading never contaminates kernel samples.
@@ -206,6 +207,14 @@ fn executeOperation(
                 else => return Error.UnsupportedType,
             };
         },
+        .stencil => {
+            const input = try requireF32Array(values, operation.inputs[0]);
+            const dimensions = try Cpu.resolveStencilDimensions(operation, input.len);
+            const output = try allocator.alloc(f32, input.len);
+            const function = library.lookup(StencilF32Fn, symbol) orelse return Error.MissingSymbol;
+            function(input.ptr, output.ptr, dimensions.rows, dimensions.columns);
+            values[@intCast(operation.output)] = .{ .f32_array = output };
+        },
     }
 }
 
@@ -337,6 +346,8 @@ fn requireU32Array(values: []?Cpu.Value, id: GraphIR.BufferId) Error![]const u32
 }
 
 pub fn compare(reference: Cpu.Result, compiled: Cpu.Result, absolute_tolerance: f32, relative_tolerance: f32) Error!Comparison {
+    if (!std.math.isFinite(absolute_tolerance) or !std.math.isFinite(relative_tolerance) or
+        absolute_tolerance < 0 or relative_tolerance < 0) return Error.InvalidInput;
     var max_absolute_error: f32 = 0;
     var max_relative_error: f32 = 0;
     var passed = true;
@@ -345,6 +356,10 @@ pub fn compare(reference: Cpu.Result, compiled: Cpu.Result, absolute_tolerance: 
             .f32_array => |actual| {
                 if (expected.len != actual.len) return Error.MismatchedLengths;
                 for (expected, actual) |expected_value, actual_value| {
+                    if (!std.math.isFinite(expected_value) or !std.math.isFinite(actual_value)) {
+                        if (!sameNonFinite(expected_value, actual_value)) passed = false;
+                        continue;
+                    }
                     const absolute_error = @abs(expected_value - actual_value);
                     const denominator = @max(@abs(expected_value), std.math.floatEps(f32));
                     const relative_error = absolute_error / denominator;
@@ -357,9 +372,13 @@ pub fn compare(reference: Cpu.Result, compiled: Cpu.Result, absolute_tolerance: 
         },
         .f32_scalar => |expected| switch (compiled.value) {
             .f32_scalar => |actual| {
-                max_absolute_error = @abs(expected - actual);
-                max_relative_error = max_absolute_error / @max(@abs(expected), std.math.floatEps(f32));
-                passed = max_absolute_error <= absolute_tolerance + relative_tolerance * @abs(expected);
+                if (!std.math.isFinite(expected) or !std.math.isFinite(actual)) {
+                    passed = sameNonFinite(expected, actual);
+                } else {
+                    max_absolute_error = @abs(expected - actual);
+                    max_relative_error = max_absolute_error / @max(@abs(expected), std.math.floatEps(f32));
+                    passed = max_absolute_error <= absolute_tolerance + relative_tolerance * @abs(expected);
+                }
             },
             else => return Error.ResultTypeMismatch,
         },
@@ -413,6 +432,12 @@ pub fn compare(reference: Cpu.Result, compiled: Cpu.Result, absolute_tolerance: 
     };
 }
 
+fn sameNonFinite(expected: f32, actual: f32) bool {
+    if (std.math.isNan(expected) or std.math.isNan(actual))
+        return std.math.isNan(expected) and std.math.isNan(actual);
+    return expected == actual;
+}
+
 fn elapsed(start: std.Io.Clock.Timestamp, io: std.Io) u64 {
     return @intCast(start.untilNow(io).raw.nanoseconds);
 }
@@ -427,4 +452,19 @@ test "compiled result comparison reports exact and incorrect arrays" {
     const failed = try compare(expected, different, 1e-6, 1e-5);
     try testing.expect(!failed.passed);
     try testing.expectEqual(@as(f32, 1), failed.max_absolute_error);
+}
+
+test "compiled result comparison handles non-finite values deliberately" {
+    const nan = std.math.nan(f32);
+    const infinity = std.math.inf(f32);
+    const expected = Cpu.Result{ .name = "out", .value = .{ .f32_array = @constCast(&[_]f32{ nan, infinity, -infinity }) } };
+    const equal_non_finite = try compare(expected, expected, 1e-6, 1e-5);
+    try testing.expect(equal_non_finite.passed);
+
+    const finite_substitution = Cpu.Result{ .name = "out", .value = .{ .f32_array = @constCast(&[_]f32{ 0, infinity, -infinity }) } };
+    try testing.expect(!(try compare(expected, finite_substitution, 1e-6, 1e-5)).passed);
+
+    const wrong_infinity_sign = Cpu.Result{ .name = "out", .value = .{ .f32_array = @constCast(&[_]f32{ nan, -infinity, -infinity }) } };
+    try testing.expect(!(try compare(expected, wrong_infinity_sign, 1e-6, 1e-5)).passed);
+    try testing.expectError(Error.InvalidInput, compare(expected, expected, -1, 1e-5));
 }

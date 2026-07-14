@@ -1,0 +1,23 @@
+# Scientific-simulation example: one explicit position update
+# position(t + dt) = position(t) + velocity(t) * dt.
+# `time_steps` repeats dt per coordinate to preserve the portable buffer ABI.
+
+task displacement(
+    velocities: array<f32>[coordinates],
+    time_steps: array<f32>[coordinates]
+) -> offsets: array<f32>[coordinates] @auto {
+    map multiply(velocities, time_steps) -> offsets;
+}
+
+task integrate(
+    offsets: array<f32>[coordinates],
+    positions: array<f32>[coordinates]
+) -> updated_positions: array<f32>[coordinates] @auto {
+    map add(offsets, positions) -> updated_positions;
+}
+
+task save(values: array<f32>[coordinates]) @cpu {}
+
+pipeline particle_update {
+    displacement -> integrate -> save
+}

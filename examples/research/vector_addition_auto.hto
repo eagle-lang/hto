@@ -1,0 +1,16 @@
+# Research scheduler benchmark. Unlike the explicit-GPU demonstration in
+# examples/vector_addition.hto, this task deliberately grants the scheduler
+# authority to select CPU or GPU for every evaluated input size.
+
+task vec_add(
+    a: array<f32>[n],
+    b: array<f32>[n]
+) -> output: array<f32>[n] @auto {
+    map add(a, b) -> output;
+}
+
+task save(result: array<f32>[n]) @cpu {}
+
+pipeline vector_addition_auto {
+    vec_add -> save
+}

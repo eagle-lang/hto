@@ -133,6 +133,13 @@ pub const Interpreter = struct {
                     else => return ExecuteError.UnsupportedType,
                 };
             },
+            .stencil => {
+                const input = values[@intCast(operation.inputs[0])] orelse return ExecuteError.MissingValue;
+                values[@intCast(operation.output)] = switch (input) {
+                    .f32_array => |array| .{ .f32_array = try self.boxBlur3x3(operation, array) },
+                    else => return ExecuteError.UnsupportedType,
+                };
+            },
             .fused_map => {
                 const first = values[@intCast(operation.inputs[0])] orelse return ExecuteError.MissingValue;
                 values[@intCast(operation.output)] = switch (first) {
@@ -244,6 +251,24 @@ pub const Interpreter = struct {
         return output;
     }
 
+    fn boxBlur3x3(self: *Interpreter, operation: GraphIR.OperationIR, input: []const f32) ExecuteError![]f32 {
+        if (operation.opcode != .box_blur_3x3) return ExecuteError.UnsupportedType;
+        const dimensions = try resolveStencilDimensions(operation, input.len);
+        const output = try self.allocator.alloc(f32, input.len);
+        for (0..dimensions.rows) |row| for (0..dimensions.columns) |column| {
+            var total: f32 = 0;
+            for (0..3) |kernel_row| for (0..3) |kernel_column| {
+                const row_offset: isize = @as(isize, @intCast(kernel_row)) - 1;
+                const column_offset: isize = @as(isize, @intCast(kernel_column)) - 1;
+                const sample_row: usize = @intCast(std.math.clamp(@as(isize, @intCast(row)) + row_offset, 0, @as(isize, @intCast(dimensions.rows - 1))));
+                const sample_column: usize = @intCast(std.math.clamp(@as(isize, @intCast(column)) + column_offset, 0, @as(isize, @intCast(dimensions.columns - 1))));
+                total += input[sample_row * dimensions.columns + sample_column];
+            };
+            output[row * dimensions.columns + column] = total / 9.0;
+        };
+        return output;
+    }
+
     fn mapF32(self: *Interpreter, operation: GraphIR.OperationIR, values: []?Value, first: []const f32) ExecuteError![]f32 {
         const output = try self.allocator.alloc(f32, first.len);
         switch (operation.opcode) {
@@ -257,7 +282,7 @@ pub const Interpreter = struct {
                 for (first, second, output) |left, right, *result|
                     result.* = if (operation.opcode == .add) left + right else left * right;
             },
-            .sum, .matmul, .fused => return ExecuteError.UnsupportedType,
+            .sum, .matmul, .box_blur_3x3, .fused => return ExecuteError.UnsupportedType,
         }
         return output;
     }
@@ -275,7 +300,7 @@ pub const Interpreter = struct {
                 for (first, second, output) |left, right, *result|
                     result.* = if (operation.opcode == .add) left +% right else left *% right;
             },
-            .sum, .matmul, .fused => return ExecuteError.UnsupportedType,
+            .sum, .matmul, .box_blur_3x3, .fused => return ExecuteError.UnsupportedType,
         }
         return output;
     }
@@ -293,7 +318,7 @@ pub const Interpreter = struct {
                 for (first, second, output) |left, right, *result|
                     result.* = if (operation.opcode == .add) left +% right else left *% right;
             },
-            .sum, .matmul, .fused => return ExecuteError.UnsupportedType,
+            .sum, .matmul, .box_blur_3x3, .fused => return ExecuteError.UnsupportedType,
         }
         return output;
     }
@@ -341,6 +366,36 @@ pub const MatmulDimensions = struct {
         return std.math.mul(usize, self.rows, self.columns) catch ExecuteError.MismatchedLengths;
     }
 };
+
+pub const MatrixDimensions = struct { rows: usize, columns: usize };
+
+pub fn resolveStencilDimensions(operation: GraphIR.OperationIR, element_count: usize) ExecuteError!MatrixDimensions {
+    const shape = operation.stencil_shape orelse return ExecuteError.UnresolvedShape;
+    var rows = constantDimension(shape.rows);
+    var columns = constantDimension(shape.columns);
+    if (dimensionsEqual(shape.rows, shape.columns)) {
+        if (rows == null) rows = columns;
+        if (columns == null) columns = rows;
+    }
+    if (rows == null and columns != null) {
+        if (columns.? == 0 or element_count % columns.? != 0) return ExecuteError.MismatchedLengths;
+        rows = element_count / columns.?;
+    }
+    if (columns == null and rows != null) {
+        if (rows.? == 0 or element_count % rows.? != 0) return ExecuteError.MismatchedLengths;
+        columns = element_count / rows.?;
+    }
+    if (rows == null and columns == null and dimensionsEqual(shape.rows, shape.columns)) {
+        const root = exactSquareRoot(element_count) orelse return ExecuteError.MismatchedLengths;
+        rows = root;
+        columns = root;
+    }
+    const resolved = MatrixDimensions{ .rows = rows orelse return ExecuteError.UnresolvedShape, .columns = columns orelse return ExecuteError.UnresolvedShape };
+    const resolved_count = std.math.mul(usize, resolved.rows, resolved.columns) catch return ExecuteError.MismatchedLengths;
+    if (resolved_count != element_count)
+        return ExecuteError.MismatchedLengths;
+    return resolved;
+}
 
 /// Resolves compile-time constants and common symbolic square shapes against
 /// actual input lengths. Fully general symbolic rectangular shapes will later
@@ -689,6 +744,28 @@ test "CPU backend executes vector addition end to end" {
     var interpreter = Interpreter.init(allocator);
     const result = try interpreter.execute(graph, &inputs);
     try testing.expectEqualSlices(f32, &.{ 5, 7, 9 }, result.value.f32_array);
+}
+
+test "CPU backend executes clamped three by three box blur" {
+    const Lexer = @import("../lexer/lexer.zig").Lexer;
+    const Parser = @import("../parser/parser.zig").Parser;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const source =
+        "task blur(pixels: matrix<f32>[3,3]) -> out: matrix<f32>[3,3] { stencil box_blur_3x3(pixels) -> out; } " ++
+        "task save(image: matrix<f32>[3,3]) {} pipeline p { blur -> save }";
+    const lexer = try Lexer.init(allocator, source);
+    const parser = try Parser.init(allocator, lexer);
+    const program = try parser.parse();
+    var builder = GraphIR.Builder.init(allocator);
+    const graph = try builder.lowerProgram(program);
+    var interpreter = Interpreter.init(allocator);
+    const result = try interpreter.execute(graph, &.{try parseInputForGraph(allocator, graph, "pixels=1,2,3,4,5,6,7,8,9")});
+    const output = result.value.f32_array;
+    try testing.expectApproxEqAbs(@as(f32, 21.0 / 9.0), output[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 5.0), output[4], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 69.0 / 9.0), output[8], 1e-6);
 }
 
 test "CPU reduction oracle accumulates long f32 inputs in f64" {

@@ -119,6 +119,7 @@ pub const Backend = struct {
             .map => try self.emitMap(kernel),
             .reduce => try self.emitReduce(kernel),
             .matmul => try self.emitMatmul(kernel),
+            .stencil => try self.emitStencil(kernel),
             .fused_map => try self.emitFusedMap(kernel),
         };
         try self.verify();
@@ -256,7 +257,7 @@ pub const Backend = struct {
             else
                 return Error.InvalidKernel,
             .sum => return Error.InvalidKernel,
-            .matmul, .fused => return Error.InvalidKernel,
+            .matmul, .box_blur_3x3, .fused => return Error.InvalidKernel,
         };
         const output_pointer = llvm.LLVMGetParam(function, @intCast(kernel.inputs.len));
         var output_indices = [_]llvm.LLVMValueRef{index};
@@ -470,6 +471,71 @@ pub const Backend = struct {
         var output_blocks = [_]llvm.LLVMBasicBlockRef{ entry, inner_exit };
         llvm.LLVMAddIncoming(output_index, &output_values, &output_blocks, 2);
 
+        llvm.LLVMPositionBuilderAtEnd(builder, exit);
+        _ = llvm.LLVMBuildRetVoid(builder);
+    }
+
+    fn emitStencil(self: *Backend, kernel: KernelIR.Kernel) Error!void {
+        if (kernel.opcode != .box_blur_3x3 or kernel.inputs.len != 1 or
+            kernel.inputs[0].type.container != .matrix or kernel.output.type.container != .matrix or
+            kernel.inputs[0].type.scalar != .f32 or kernel.output.type.scalar != .f32)
+            return Error.InvalidKernel;
+        const i64_type = llvm.LLVMInt64TypeInContext(self.context);
+        const f32_type = llvm.LLVMFloatTypeInContext(self.context);
+        const pointer_type = llvm.LLVMPointerTypeInContext(self.context, 0);
+        var parameter_types = [_]llvm.LLVMTypeRef{ pointer_type, pointer_type, i64_type, i64_type };
+        const function_type = llvm.LLVMFunctionType(llvm.LLVMVoidTypeInContext(self.context), &parameter_types, parameter_types.len, 0);
+        const name = try self.allocator.dupeZ(u8, kernel.name);
+        const function = llvm.LLVMAddFunction(self.module, name.ptr, function_type);
+        llvm.LLVMSetValueName2(llvm.LLVMGetParam(function, 0), "input", 5);
+        llvm.LLVMSetValueName2(llvm.LLVMGetParam(function, 1), "output", 6);
+        llvm.LLVMSetValueName2(llvm.LLVMGetParam(function, 2), "rows", 4);
+        llvm.LLVMSetValueName2(llvm.LLVMGetParam(function, 3), "columns", 7);
+        self.addPointerAttributes(function, 1);
+        const entry = llvm.LLVMAppendBasicBlockInContext(self.context, function, "entry");
+        const loop = llvm.LLVMAppendBasicBlockInContext(self.context, function, "loop");
+        const body = llvm.LLVMAppendBasicBlockInContext(self.context, function, "body");
+        const exit = llvm.LLVMAppendBasicBlockInContext(self.context, function, "exit");
+        const builder = llvm.LLVMCreateBuilderInContext(self.context) orelse return Error.OutOfMemory;
+        defer llvm.LLVMDisposeBuilder(builder);
+        const zero = llvm.LLVMConstInt(i64_type, 0, 0);
+        const one = llvm.LLVMConstInt(i64_type, 1, 0);
+        llvm.LLVMPositionBuilderAtEnd(builder, entry);
+        const count = llvm.LLVMBuildMul(builder, llvm.LLVMGetParam(function, 2), llvm.LLVMGetParam(function, 3), "count");
+        _ = llvm.LLVMBuildBr(builder, loop);
+        llvm.LLVMPositionBuilderAtEnd(builder, loop);
+        const index = llvm.LLVMBuildPhi(builder, i64_type, "index");
+        const in_bounds = llvm.LLVMBuildICmp(builder, llvm.LLVMIntULT, index, count, "in.bounds");
+        _ = llvm.LLVMBuildCondBr(builder, in_bounds, body, exit);
+        llvm.LLVMPositionBuilderAtEnd(builder, body);
+        const columns = llvm.LLVMGetParam(function, 3);
+        const rows = llvm.LLVMGetParam(function, 2);
+        const row = llvm.LLVMBuildUDiv(builder, index, columns, "row");
+        const column = llvm.LLVMBuildURem(builder, index, columns, "column");
+        const row_prev = llvm.LLVMBuildSelect(builder, llvm.LLVMBuildICmp(builder, llvm.LLVMIntEQ, row, zero, "row.first"), zero, llvm.LLVMBuildSub(builder, row, one, "row.prev.raw"), "row.prev");
+        const row_next_raw = llvm.LLVMBuildAdd(builder, row, one, "row.next.raw");
+        const row_next = llvm.LLVMBuildSelect(builder, llvm.LLVMBuildICmp(builder, llvm.LLVMIntULT, row_next_raw, rows, "row.next.valid"), row_next_raw, llvm.LLVMBuildSub(builder, rows, one, "row.last"), "row.next");
+        const column_prev = llvm.LLVMBuildSelect(builder, llvm.LLVMBuildICmp(builder, llvm.LLVMIntEQ, column, zero, "column.first"), zero, llvm.LLVMBuildSub(builder, column, one, "column.prev.raw"), "column.prev");
+        const column_next_raw = llvm.LLVMBuildAdd(builder, column, one, "column.next.raw");
+        const column_next = llvm.LLVMBuildSelect(builder, llvm.LLVMBuildICmp(builder, llvm.LLVMIntULT, column_next_raw, columns, "column.next.valid"), column_next_raw, llvm.LLVMBuildSub(builder, columns, one, "column.last"), "column.next");
+        const sample_rows = [_]llvm.LLVMValueRef{ row_prev, row, row_next };
+        const sample_columns = [_]llvm.LLVMValueRef{ column_prev, column, column_next };
+        var total = llvm.LLVMConstReal(f32_type, 0);
+        for (sample_rows) |sample_row| for (sample_columns) |sample_column| {
+            const sample_index = llvm.LLVMBuildAdd(builder, llvm.LLVMBuildMul(builder, sample_row, columns, "sample.row"), sample_column, "sample.index");
+            var indices = [_]llvm.LLVMValueRef{sample_index};
+            const pointer = llvm.LLVMBuildInBoundsGEP2(builder, f32_type, llvm.LLVMGetParam(function, 0), &indices, 1, "sample.ptr");
+            total = llvm.LLVMBuildFAdd(builder, total, llvm.LLVMBuildLoad2(builder, f32_type, pointer, "sample"), "blur.sum");
+        };
+        const blurred = llvm.LLVMBuildFDiv(builder, total, llvm.LLVMConstReal(f32_type, 9), "blurred");
+        var output_indices = [_]llvm.LLVMValueRef{index};
+        const output_pointer = llvm.LLVMBuildInBoundsGEP2(builder, f32_type, llvm.LLVMGetParam(function, 1), &output_indices, 1, "output.ptr");
+        _ = llvm.LLVMBuildStore(builder, blurred, output_pointer);
+        const next = llvm.LLVMBuildAdd(builder, index, one, "next");
+        _ = llvm.LLVMBuildBr(builder, loop);
+        var incoming_values = [_]llvm.LLVMValueRef{ zero, next };
+        var incoming_blocks = [_]llvm.LLVMBasicBlockRef{ entry, body };
+        llvm.LLVMAddIncoming(index, &incoming_values, &incoming_blocks, 2);
         llvm.LLVMPositionBuilderAtEnd(builder, exit);
         _ = llvm.LLVMBuildRetVoid(builder);
     }

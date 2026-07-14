@@ -112,7 +112,13 @@ pub fn run(
     compilation_ns: u64,
     options: Options,
 ) !Result {
-    var observations = try std.ArrayList(Observation).initCapacity(allocator, options.sizes.len * 5);
+    if (options.calibration_path) |path| {
+        const loaded = try @import("../calibration/runner.zig").loadModels(allocator, io, path);
+        for (options.sizes) |evaluation_size| for (loaded.training_sizes) |training_size| {
+            if (evaluation_size == training_size) return error.TrainingEvaluationSizeOverlap;
+        };
+    }
+    var observations = try std.ArrayList(Observation).initCapacity(allocator, options.sizes.len * 6);
     const links = try allocator.alloc(RunLink, options.sizes.len);
     for (options.sizes, links) |size, *link| {
         const inputs = try Benchmark.generateInputs(allocator, graph, size);
@@ -325,7 +331,7 @@ fn writeManifest(
         .environment = environment,
         .methodology = .{
             .training_evaluation_separation = "calibration data must be produced separately",
-            .randomization = "five policy orders randomized independently within every size and round",
+            .randomization = "eight policy orders randomized independently within every size and round",
             .regret = "observed policy mean minus best observed policy mean at the same size",
             .wrong_device_scope = "reported only when the pipeline contains one executable task",
             .raw_data = "each linked scheduler JSON contains every warm-up and measured observation",
@@ -425,8 +431,8 @@ fn writeTimingSvg(allocator: std.mem.Allocator, io: std.Io, path: []const u8, ro
             .{ left, y, left + plot_width, y, left - 8, y + 4, value },
         );
     }
-    const configurations = [_][]const u8{ "cpu_only", "gpu_only", "threshold", "cost_based", "locality_aware" };
-    const colors = [_][]const u8{ "#2563eb", "#dc2626", "#7c3aed", "#059669", "#d97706" };
+    const configurations = [_][]const u8{ "cpu_only", "gpu_only", "threshold", "cost_based", "guarded_cost", "locality_aware", "heft", "cpop" };
+    const colors = [_][]const u8{ "#2563eb", "#dc2626", "#7c3aed", "#059669", "#0891b2", "#d97706", "#db2777", "#4f46e5" };
     for (configurations, colors, 0..) |configuration, color, config_index| {
         try output.writer.print("<polyline fill=\"none\" stroke=\"{s}\" stroke-width=\"2.5\" points=\"", .{color});
         for (rows) |row| {

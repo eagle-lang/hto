@@ -62,13 +62,20 @@ pub const Lexer = struct {
                 },
                 '}' => try self._add_token(.RightBrace, "}"),
                 '{' => try self._add_token(.LeftBrace, "{"),
-                '<' => try self._add_token(.LeftAngleBracket, "<"),
-                '>' => try self._add_token(.RightAngleBracket, ">"),
+                '<' => if (self._peek() == '=') try self._add_two_character_token(.LessEqual, "<=") else try self._add_token(.LeftAngleBracket, "<"),
+                '>' => if (self._peek() == '=') try self._add_two_character_token(.GreaterEqual, ">=") else try self._add_token(.RightAngleBracket, ">"),
                 ']' => try self._add_token(.RightSquareBracket, "]"),
                 '[' => try self._add_token(.LeftSquareBracket, "["),
                 ':' => try self._add_token(.Colon, ":"),
                 ',' => try self._add_token(.Comma, ","),
                 ';' => try self._add_token(.Semicolon, ";"),
+                '+' => try self._add_token(.Plus, "+"),
+                '*' => try self._add_token(.Star, "*"),
+                '/' => try self._add_token(.Slash, "/"),
+                '%' => try self._add_token(.Percent, "%"),
+                '=' => if (self._peek() == '=') try self._add_two_character_token(.EqualEqual, "==") else try self._add_token(.Equal, "="),
+                '!' => if (self._peek() == '=') try self._add_two_character_token(.BangEqual, "!=") else try self._add_token(.Bang, "!"),
+                '.' => if (self._peek() == '.') try self._add_two_character_token(.DotDot, "..") else return TokenErrors.UnexpectedCharacter,
                 '(' => try self._add_token(.LeftParenthesis, "("),
                 ')' => try self._add_token(.RightParenthesis, ")"),
                 '-' => {
@@ -76,12 +83,12 @@ pub const Lexer = struct {
                         self._next();
                         try self._add_token_at(.Arrow, "->", self._position - 1, self._column - 1);
                     } else {
-                        return TokenErrors.UnexpectedCharacter;
+                        try self._add_token(.Minus, "-");
                     }
                 },
                 '0'...'9' => {
-                    const digits = self._scan_digits();
-                    try self._add_scanned_token(.IntegerLiteral, digits);
+                    const number = self._scan_number();
+                    try self._add_scanned_token(if (std.mem.indexOfScalar(u8, number, '.') != null) .FloatLiteral else .IntegerLiteral, number);
                     continue;
                 },
                 'a'...'z', 'A'...'Z', '_', '@' => {
@@ -111,14 +118,30 @@ pub const Lexer = struct {
         return self._position >= self._source.len;
     }
 
-    fn _scan_digits(self: *Lexer) []const u8 {
+    fn _scan_number(self: *Lexer) []const u8 {
         const start = self._position;
 
         while (!self._is_at_end() and std.ascii.isDigit(self._source[self._position])) {
             self._next();
         }
 
+        // A decimal point belongs to a number only when it is followed by a
+        // digit. This keeps the range operator in `0..n` unambiguous.
+        if (!self._is_at_end() and self._source[self._position] == '.' and
+            self._position + 1 < self._source.len and std.ascii.isDigit(self._source[self._position + 1]))
+        {
+            self._next();
+            while (!self._is_at_end() and std.ascii.isDigit(self._source[self._position])) self._next();
+        }
+
         return self._source[start..self._position];
+    }
+
+    fn _add_two_character_token(self: *Lexer, kind: TokenKind, raw: []const u8) !void {
+        const start = self._position;
+        const column = self._column;
+        self._next();
+        try self._add_token_at(kind, raw, start, column);
     }
 
     fn _scan_letters(self: *Lexer) []const u8 {
@@ -267,13 +290,13 @@ test "Lexer - scans keywords, portable scalar names, and device directives" {
     lex.close();
 }
 
-test "Lexer - scans identifiers with underscores, digits" {
+test "Lexer - scans stencil keyword and identifiers with underscores or digits" {
     const source = "stencil image_2 load_task";
     const lex = try Lexer.init(std.testing.allocator_instance.allocator(), source);
     const output = try lex.scan();
 
     try testing.expectEqual(@as(usize, 4), output.items.len);
-    try expectToken(output.items[0], .{ .Identifier = "stencil" }, "stencil");
+    try expectToken(output.items[0], .Stencil, "stencil");
     try expectToken(output.items[1], .{ .Identifier = "image_2" }, "image_2");
     try expectToken(output.items[2], .{ .Identifier = "load_task" }, "load_task");
     try expectToken(output.items[3], .EOF, "");

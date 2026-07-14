@@ -69,6 +69,7 @@ pub const Analyzer = struct {
                 .map => |map| map.output,
                 .reduce => |reduce| reduce.output,
                 .matmul => |matmul| matmul.output,
+                .stencil => |stencil| stencil.output,
             };
             if (wrote_output) try self.report("task output has more than one writer", output_ref.span);
             wrote_output = true;
@@ -77,8 +78,37 @@ pub const Analyzer = struct {
                 .map => |map| try self.analyzeMap(task, map, &symbols),
                 .reduce => |reduce| try self.analyzeReduce(task, reduce, &symbols),
                 .matmul => |matmul| try self.analyzeMatmul(task, matmul, &symbols),
+                .stencil => |stencil| try self.analyzeStencil(task, stencil, &symbols),
             }
         }
+    }
+
+    fn analyzeStencil(
+        self: *Analyzer,
+        task: Ast.TaskDeclaration,
+        operation: Ast.DataParallelOperation,
+        symbols: *const std.StringHashMap(Ast.Parameter),
+    ) !void {
+        const output = try self.requireDeclaredOutput(task, operation.output);
+        if (output == null) return;
+        if (!std.mem.eql(u8, operation.operator.name, "box_blur_3x3"))
+            try self.report("unsupported stencil operator", operation.operator.span);
+        if (operation.inputs.len != 1) {
+            try self.report("stencil requires exactly one input matrix", operation.span);
+            return;
+        }
+        const input = symbols.get(operation.inputs[0].name) orelse {
+            try self.report("operation reads an undefined value", operation.inputs[0].span);
+            return;
+        };
+        if (input.type_expr != .matrix or output.?.type_expr != .matrix) {
+            try self.report("stencil input and output must be matrices", operation.span);
+            return;
+        }
+        if (!types.parametersCompatible(input, output.?))
+            try self.report("stencil input and output types or shapes do not match", operation.span);
+        const scalar = types.containerScalar(input.type_expr) orelse return;
+        if (scalar != .f32) try self.report("box_blur_3x3 currently requires f32 matrices", operation.span);
     }
 
     fn analyzeMatmul(
@@ -221,29 +251,39 @@ pub const Analyzer = struct {
         var seen = std.StringHashMap(void).init(self.allocator);
         defer seen.deinit();
 
-        for (pipeline.steps) |step| {
-            if (!tasks.contains(step.name)) try self.report("pipeline references an undefined task", step.span);
-            if (seen.contains(step.name)) {
-                try self.report("pipeline repeats a task and would form a cycle", step.span);
-            } else {
-                try seen.put(step.name, {});
+        for (pipeline.chains) |chain| {
+            for (chain.steps) |step| {
+                if (!tasks.contains(step.name)) try self.report("pipeline references an undefined task", step.span);
+                if (!seen.contains(step.name)) try seen.put(step.name, {});
             }
         }
 
-        if (pipeline.steps.len < 2) return;
-        for (pipeline.steps[0 .. pipeline.steps.len - 1], pipeline.steps[1..]) |from, to| {
-            const producer = tasks.get(from.name) orelse continue;
-            const consumer = tasks.get(to.name) orelse continue;
-            const output = producer.output orelse {
-                try self.report("non-final pipeline task must declare an output", from.span);
-                continue;
-            };
-            if (consumer.params.len == 0) {
-                try self.report("non-initial pipeline task must accept an input", to.span);
-                continue;
-            }
-            if (!types.parametersCompatible(output, consumer.params[0])) {
-                try self.report("pipeline connects incompatible task types or shapes", to.span);
+        for (pipeline.chains) |chain| {
+            if (chain.steps.len < 2) continue;
+            for (chain.steps[0 .. chain.steps.len - 1], chain.steps[1..]) |from, to| {
+                const producer = tasks.get(from.name) orelse continue;
+                const consumer = tasks.get(to.name) orelse continue;
+                const output = producer.output orelse {
+                    try self.report("pipeline producer must declare an output", from.span);
+                    continue;
+                };
+                var compatible: usize = 0;
+                for (consumer.params) |parameter| {
+                    if (types.parametersCompatible(output, parameter)) compatible += 1;
+                }
+                if (compatible == 0) {
+                    try self.report("pipeline connects incompatible task types or shapes", to.span);
+                } else if (compatible > 1) {
+                    var named_match = false;
+                    for (consumer.params) |parameter| {
+                        if (std.mem.eql(u8, output.name, parameter.name) and
+                            types.parametersCompatible(output, parameter)) named_match = true;
+                    }
+                    if (!named_match) try self.report(
+                        "pipeline dependency is ambiguous; name a consumer parameter after the producer output",
+                        to.span,
+                    );
+                }
             }
         }
     }
@@ -381,4 +421,16 @@ test "semantic analysis validates matrix multiplication dimensions" {
     );
     try testing.expect(!invalid);
     try testing.expectEqualStrings("matmul inner dimensions do not match", invalid_reporter.diagnostics.items[0].message);
+}
+
+test "semantic analysis validates box blur matrix shapes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var reporter = try diagnostics.Reporter.init(arena.allocator());
+    const valid = try analyzeSource(
+        arena.allocator(),
+        "task blur(image: matrix<f32>[h,w]) -> out: matrix<f32>[h,w] { stencil box_blur_3x3(image) -> out; }",
+        &reporter,
+    );
+    try testing.expect(valid);
 }

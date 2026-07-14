@@ -1,0 +1,11 @@
+# Reduction-bound workload used to study synchronization and reassociation.
+
+task total(values: array<f32>[n]) -> result: f32 @auto {
+    reduce sum(values) -> result;
+}
+
+task report(value: f32) @cpu {}
+
+pipeline reduction_sum {
+    total -> report
+}

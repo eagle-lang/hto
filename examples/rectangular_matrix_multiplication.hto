@@ -1,0 +1,15 @@
+# A 2x3 matrix multiplied by a 3x4 matrix produces a 2x4 matrix.
+# Bind m, k, and n at runtime so the same source supports other rectangles.
+
+task multiply(
+    a: matrix<f32>[m, k],
+    b: matrix<f32>[k, n]
+) -> output: matrix<f32>[m, n] @auto {
+    matmul(a, b) -> output;
+}
+
+task save(result: matrix<f32>[m, n]) @cpu {}
+
+pipeline rectangular_matrix_multiplication {
+    multiply -> save
+}

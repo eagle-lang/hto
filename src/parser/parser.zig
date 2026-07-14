@@ -92,6 +92,7 @@ pub const Parser = struct {
                 .span = token.span(),
             }, token.span()) };
         }
+        if (self.match(.Stencil)) return .{ .stencil = try self.parseNamedDataParallelOperation() };
         return ParseErrors.ExpectedOperation;
     }
 
@@ -134,17 +135,26 @@ pub const Parser = struct {
         try self.consume(.LeftBrace);
         if (self.check(.RightBrace)) return ParseErrors.EmptyPipeline;
 
-        var steps = try std.ArrayList(Ast.NameRef).initCapacity(self.allocator, 0);
-        const first = try self.consumeIdentifier();
-        try steps.append(self.allocator, .{ .name = first.Literal(), .span = first.span() });
+        var chains = try std.ArrayList(Ast.PipelineChain).initCapacity(self.allocator, 1);
+        while (!self.check(.RightBrace)) {
+            var steps = try std.ArrayList(Ast.NameRef).initCapacity(self.allocator, 1);
+            const first = try self.consumeIdentifier();
+            try steps.append(self.allocator, .{ .name = first.Literal(), .span = first.span() });
 
-        while (self.match(.Arrow)) {
-            const step = try self.consumeIdentifier();
-            try steps.append(self.allocator, .{ .name = step.Literal(), .span = step.span() });
+            while (self.match(.Arrow)) {
+                const step = try self.consumeIdentifier();
+                try steps.append(self.allocator, .{ .name = step.Literal(), .span = step.span() });
+            }
+            try chains.append(self.allocator, .{ .steps = try steps.toOwnedSlice(self.allocator) });
+            if (self.match(.Semicolon)) {
+                while (self.match(.Semicolon)) {}
+                continue;
+            }
+            if (!self.check(.RightBrace)) return ParseErrors.UnexpectedToken;
         }
         try self.consume(.RightBrace);
 
-        return .{ .name = name.Literal(), .span = name.span(), .steps = try steps.toOwnedSlice(self.allocator) };
+        return .{ .name = name.Literal(), .span = name.span(), .chains = try chains.toOwnedSlice(self.allocator) };
     }
 
     fn parseParameters(self: *Parser) ParseErrors![]Ast.Parameter {
@@ -346,6 +356,18 @@ test "Parser parses a linear pipeline" {
     const program = try parser.parse();
 
     const pipeline = program.declarations[0].pipeline;
-    try testing.expectEqual(@as(usize, 4), pipeline.steps.len);
-    try testing.expectEqualStrings("vec_add", pipeline.steps[2].name);
+    try testing.expectEqual(@as(usize, 1), pipeline.chains.len);
+    try testing.expectEqual(@as(usize, 4), pipeline.chains[0].steps.len);
+    try testing.expectEqualStrings("vec_add", pipeline.chains[0].steps[2].name);
+}
+
+test "Parser parses branching pipeline chains" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const lexer = try Lexer.init(arena.allocator(), "pipeline fork_join { source -> left -> join; source -> right -> join; join -> save; }");
+    const parser = try Parser.init(arena.allocator(), lexer);
+    const program = try parser.parse();
+    const pipeline = program.declarations[0].pipeline;
+    try testing.expectEqual(@as(usize, 3), pipeline.chains.len);
+    try testing.expectEqualStrings("right", pipeline.chains[1].steps[1].name);
 }

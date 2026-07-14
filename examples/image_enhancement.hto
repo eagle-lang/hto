@@ -1,0 +1,30 @@
+# A flattened image-style matrix pipeline. Every element represents one pixel
+# channel. Gain, bias, and mask matrices let the current portable map language
+# demonstrate a realistic multi-stage enhancement flow without file I/O.
+
+task gain(
+    pixels: matrix<f32>[height, width],
+    gain_map: matrix<f32>[height, width]
+) -> adjusted: matrix<f32>[height, width] @auto {
+    map multiply(pixels, gain_map) -> adjusted;
+}
+
+task bias(
+    adjusted: matrix<f32>[height, width],
+    bias_map: matrix<f32>[height, width]
+) -> shifted: matrix<f32>[height, width] @auto {
+    map add(adjusted, bias_map) -> shifted;
+}
+
+task mask(
+    shifted: matrix<f32>[height, width],
+    mask_map: matrix<f32>[height, width]
+) -> output: matrix<f32>[height, width] @auto {
+    map multiply(shifted, mask_map) -> output;
+}
+
+task save(image: matrix<f32>[height, width]) @cpu {}
+
+pipeline image_enhancement {
+    gain -> bias -> mask -> save
+}

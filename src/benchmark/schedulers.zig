@@ -16,7 +16,10 @@ const policies = [_]Scheduler.Policy{
     .gpu_only,
     .threshold,
     .cost_based,
+    .guarded_cost,
     .locality_aware,
+    .heft,
+    .cpop,
 };
 
 pub const Row = struct {
@@ -222,6 +225,8 @@ fn buildPlans(
         const plan = try Scheduler.schedule(allocator, graph, graph.pipelines[0], policy, costs, .{
             .gpu_available = true,
             .gpu_threshold_elements = 65_536,
+            .guarded_gpu_minimum_elements = 65_536,
+            .guarded_required_speedup = 1.25,
         });
         named.* = .{
             .configuration = @tagName(policy),
@@ -250,6 +255,8 @@ fn medianPlanningTime(
         _ = try Scheduler.schedule(trial_arena.allocator(), graph, graph.pipelines[0], policy, costs, .{
             .gpu_available = true,
             .gpu_threshold_elements = 65_536,
+            .guarded_gpu_minimum_elements = 65_536,
+            .guarded_required_speedup = 1.25,
         });
         sample.* = @intCast(start.untilNow(io).raw.nanoseconds);
         trial_arena.deinit();
@@ -280,7 +287,8 @@ fn runRounds(
     input_size: usize,
 ) !void {
     for (0..count) |repetition| {
-        var order = [_]usize{ 0, 1, 2, 3, 4 };
+        var order: [policies.len]usize = undefined;
+        for (&order, 0..) |*entry, index| entry.* = index;
         shuffle(&order, rng);
         for (order, 0..) |configuration_index, order_index| {
             var trial_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -459,7 +467,7 @@ fn writeJson(
 }
 
 test "scheduler benchmark randomization is deterministic" {
-    var first = [_]usize{ 0, 1, 2, 3, 4 };
+    var first = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
     var second = first;
     var rng_a = Statistics.Rng.init(42);
     var rng_b = Statistics.Rng.init(42);

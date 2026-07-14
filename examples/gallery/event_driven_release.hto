@@ -1,0 +1,42 @@
+# Demonstrates per-task successor release. After `seed`, `square_branch` and
+# `copy_branch` run independently. `square_again` depends only on the CPU
+# square branch, so it may start without waiting for the Metal copy branch.
+
+task seed(
+    input: array<f32>[n]
+) -> base: array<f32>[n] @cpu {
+    map identity(input) -> base;
+}
+
+task square_branch(
+    base: array<f32>[n]
+) -> squared: array<f32>[n] @cpu {
+    map square(base) -> squared;
+}
+
+task square_again(
+    squared: array<f32>[n]
+) -> squared_twice: array<f32>[n] @cpu {
+    map square(squared) -> squared_twice;
+}
+
+task copy_branch(
+    base: array<f32>[n]
+) -> copied: array<f32>[n] @gpu {
+    map identity(base) -> copied;
+}
+
+task combine(
+    squared_twice: array<f32>[n],
+    copied: array<f32>[n]
+) -> output: array<f32>[n] @gpu {
+    map add(squared_twice, copied) -> output;
+}
+
+task save(output: array<f32>[n]) @cpu {}
+
+pipeline event_driven_release {
+    seed -> square_branch -> square_again -> combine;
+    seed -> copy_branch -> combine;
+    combine -> save;
+}

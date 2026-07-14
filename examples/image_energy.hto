@@ -1,0 +1,20 @@
+# Image-style transform followed by a global reduction. This combines a
+# bandwidth-oriented map stage with a synchronization-heavy reduction stage.
+
+task square_pixels(
+    pixels: matrix<f32>[height, width]
+) -> squared: matrix<f32>[height, width] @auto {
+    map square(pixels) -> squared;
+}
+
+task energy(
+    squared: matrix<f32>[height, width]
+) -> total: f32 @auto {
+    reduce sum(squared) -> total;
+}
+
+task report(value: f32) @cpu {}
+
+pipeline image_energy {
+    square_pixels -> energy -> report
+}

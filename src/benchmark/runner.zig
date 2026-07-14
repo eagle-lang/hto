@@ -1,5 +1,6 @@
 const std = @import("std");
 const GraphIR = @import("../ir/tir.zig");
+const ShapeBindings = @import("../ir/shapes.zig");
 const Ast = @import("../ast/ast.zig");
 const Cpu = @import("../runtime/cpu.zig");
 const LlvmRuntime = @import("../runtime/llvm.zig");
@@ -13,6 +14,10 @@ pub const Options = struct {
     generated_input_size: ?usize = null,
     calibration_path: ?[]const u8 = null,
     fusion: bool = false,
+    worker_count: ?usize = null,
+    /// Serialized with every result so symbolic rectangular workloads are
+    /// reproducible from the measurement artifact alone.
+    dimension_bindings: []const ShapeBindings.Binding = &.{},
 };
 
 pub const ParsedArguments = struct {
@@ -54,6 +59,7 @@ pub const Result = struct {
 pub fn parseArguments(allocator: std.mem.Allocator, arguments: []const []const u8) !ParsedArguments {
     var options: Options = .{};
     var inputs = try std.ArrayList([]const u8).initCapacity(allocator, 0);
+    var dimension_arguments = try std.ArrayList([]const u8).initCapacity(allocator, 0);
     for (arguments) |argument| {
         if (parseOptionValue(argument, "--warmups=")) |value| {
             options.warmups = try parseUnsigned(usize, value);
@@ -65,6 +71,8 @@ pub fn parseArguments(allocator: std.mem.Allocator, arguments: []const []const u
             options.seed = try parseUnsigned(u64, value);
         } else if (parseOptionValue(argument, "--size=")) |value| {
             options.generated_input_size = try parseUnsigned(usize, value);
+        } else if (parseOptionValue(argument, "--workers=")) |value| {
+            options.worker_count = try parseUnsigned(usize, value);
         } else if (parseOptionValue(argument, "--calibration=")) |value| {
             if (value.len == 0) return error.InvalidBenchmarkOptions;
             options.calibration_path = value;
@@ -75,21 +83,29 @@ pub fn parseArguments(allocator: std.mem.Allocator, arguments: []const []const u
                 false
             else
                 return error.InvalidBenchmarkOptions;
+        } else if (std.mem.startsWith(u8, argument, "--dim=")) {
+            try dimension_arguments.append(allocator, argument);
         } else if (std.mem.startsWith(u8, argument, "--")) {
             return error.UnknownBenchmarkOption;
         } else {
             try inputs.append(allocator, argument);
         }
     }
+    const dimensions = try ShapeBindings.prepareArguments(allocator, dimension_arguments.items);
     if (options.repetitions < 2 or options.bootstrap_iterations < 100)
         return error.InvalidBenchmarkOptions;
     if (options.generated_input_size != null and inputs.items.len != 0)
         return error.ConflictingBenchmarkInputs;
-    if (options.generated_input_size == null and inputs.items.len == 0)
+    if (options.generated_input_size == null and inputs.items.len == 0 and dimensions.bindings.len == 0)
         return error.MissingBenchmarkInputs;
     if (options.generated_input_size == 0) return error.InvalidBenchmarkOptions;
+    if (options.worker_count == 0) return error.InvalidBenchmarkOptions;
     if (options.fusion and options.calibration_path != null) return error.FusionCalibrationNotAvailable;
-    return .{ .options = options, .input_assignments = try inputs.toOwnedSlice(allocator) };
+    options.dimension_bindings = dimensions.bindings;
+    return .{
+        .options = options,
+        .input_assignments = try inputs.toOwnedSlice(allocator),
+    };
 }
 
 pub fn prepareInputs(
@@ -98,6 +114,8 @@ pub fn prepareInputs(
     parsed: ParsedArguments,
 ) ![]Cpu.Input {
     if (parsed.options.generated_input_size) |size| return generateInputs(allocator, graph, size);
+    if (parsed.input_assignments.len == 0 and parsed.options.dimension_bindings.len != 0)
+        return generateInputs(allocator, graph, 1);
     const inputs = try allocator.alloc(Cpu.Input, parsed.input_assignments.len);
     for (parsed.input_assignments, inputs) |assignment, *input| input.* = try Cpu.parseInputForGraph(allocator, graph, assignment);
     return inputs;
@@ -436,7 +454,7 @@ fn generatedElementCount(shape: Ast.Shape, requested: usize) !usize {
         .dynamic_array, .dynamic_matrix => requested,
         .array => |dimension| switch (dimension) {
             .symbolic => requested,
-            .constant => |count| if (count == requested) requested else error.GeneratedSizeShapeMismatch,
+            .constant => |count| std.math.cast(usize, count) orelse error.GeneratedSizeShapeMismatch,
         },
         .matrix => |matrix| count: {
             const rows = switch (matrix.rows) {
@@ -448,8 +466,7 @@ fn generatedElementCount(shape: Ast.Shape, requested: usize) !usize {
                 .symbolic => break :count requested,
             };
             const count_u64 = std.math.mul(u64, rows, columns) catch return error.GeneratedSizeShapeMismatch;
-            if (count_u64 != requested) return error.GeneratedSizeShapeMismatch;
-            break :count requested;
+            break :count std.math.cast(usize, count_u64) orelse error.GeneratedSizeShapeMismatch;
         },
     };
 }
@@ -603,4 +620,39 @@ test "benchmark arguments parse opt-in fusion" {
         "--size=1024",
     });
     try testing.expect(parsed.options.fusion);
+}
+
+test "benchmark arguments preserve runtime dimension bindings" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try parseArguments(arena.allocator(), &.{
+        "--dim=m=2",
+        "--dim=k=3",
+        "a=1,2,3,4,5,6",
+        "--repetitions=2",
+        "--bootstrap=100",
+    });
+    try testing.expectEqual(@as(usize, 2), parsed.options.dimension_bindings.len);
+    try testing.expectEqualStrings("m", parsed.options.dimension_bindings[0].name);
+    try testing.expectEqual(@as(usize, 1), parsed.input_assignments.len);
+}
+
+test "resolved shapes can generate differently sized matrix inputs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const f32_type = Ast.TypeExpression{ .scalar = .f32 };
+    const matrix_type = Ast.TypeExpression{ .matrix = @constCast(&f32_type) };
+    const buffers = [_]GraphIR.BufferIR{
+        .{ .id = 0, .name = "a", .type_expr = matrix_type, .shape = .{ .matrix = .{ .rows = .{ .constant = 2 }, .columns = .{ .constant = 3 } } }, .producer = null, .consumers = @constCast(&[_]GraphIR.TaskId{0}) },
+        .{ .id = 1, .name = "b", .type_expr = matrix_type, .shape = .{ .matrix = .{ .rows = .{ .constant = 3 }, .columns = .{ .constant = 4 } } }, .producer = null, .consumers = @constCast(&[_]GraphIR.TaskId{0}) },
+    };
+    const graph = GraphIR.ProgramIR{
+        .tasks = @constCast(&[_]GraphIR.TaskIR{.{ .id = 0, .name = "multiply", .placement = .automatic, .inputs = @constCast(&[_]GraphIR.BufferId{ 0, 1 }), .output = null, .operations = &.{} }}),
+        .buffers = @constCast(&buffers),
+        .pipelines = @constCast(&[_]GraphIR.PipelineIR{.{ .name = "p", .tasks = @constCast(&[_]GraphIR.TaskId{0}), .dependencies = &.{} }}),
+    };
+    const inputs = try generateInputs(allocator, graph, 1);
+    try testing.expectEqual(@as(usize, 6), inputs[0].value.f32_array.len);
+    try testing.expectEqual(@as(usize, 12), inputs[1].value.f32_array.len);
 }

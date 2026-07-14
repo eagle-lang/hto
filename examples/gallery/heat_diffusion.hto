@@ -1,0 +1,35 @@
+# Heat-diffusion demonstration expressed entirely with HTO's general matrix
+# and stencil primitives. Each stage performs one Jacobi-style smoothing step.
+# The repeated stages make device residency important: an efficient GPU plan
+# uploads the field once, reuses resident intermediate buffers, and downloads
+# only the final field before the CPU sink consumes it.
+
+task diffuse_1(
+    pixels: matrix<f32>[height, width]
+) -> field_1: matrix<f32>[height, width] @auto {
+    stencil box_blur_3x3(pixels) -> field_1;
+}
+
+task diffuse_2(
+    field_1: matrix<f32>[height, width]
+) -> field_2: matrix<f32>[height, width] @auto {
+    stencil box_blur_3x3(field_1) -> field_2;
+}
+
+task diffuse_3(
+    field_2: matrix<f32>[height, width]
+) -> field_3: matrix<f32>[height, width] @auto {
+    stencil box_blur_3x3(field_2) -> field_3;
+}
+
+task diffuse_4(
+    field_3: matrix<f32>[height, width]
+) -> output: matrix<f32>[height, width] @auto {
+    stencil box_blur_3x3(field_3) -> output;
+}
+
+task save(field: matrix<f32>[height, width]) @cpu {}
+
+pipeline heat_diffusion {
+    diffuse_1 -> diffuse_2 -> diffuse_3 -> diffuse_4 -> save
+}

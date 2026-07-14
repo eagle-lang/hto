@@ -134,6 +134,10 @@ pub fn execute(
                     )
                 else
                     null;
+                const stencil_dimensions = if (operation.kind == .stencil)
+                    try Cpu.resolveStencilDimensions(operation, input_length)
+                else
+                    null;
                 const output_length: usize = if (operation.kind == .reduce)
                     1
                 else if (dimensions) |resolved|
@@ -155,6 +159,13 @@ pub fn execute(
                         symbol,
                         input_buffers[0],
                         input_buffers[1],
+                        states[output_index].gpu.?,
+                        resolved,
+                    )
+                else if (stencil_dimensions) |resolved|
+                    try metal_session.runStencilBuffer(
+                        symbol,
+                        input_buffers[0],
                         states[output_index].gpu.?,
                         resolved,
                     )

@@ -1,0 +1,13 @@
+# First-class neighborhood operation with clamped boundary sampling.
+
+task blur(
+    pixels: matrix<f32>[height, width]
+) -> output: matrix<f32>[height, width] @auto {
+    stencil box_blur_3x3(pixels) -> output;
+}
+
+task save(image: matrix<f32>[height, width]) @cpu {}
+
+pipeline image_blur {
+    blur -> save
+}

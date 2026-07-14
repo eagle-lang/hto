@@ -1,0 +1,27 @@
+# Numerical-method example: smooth a two-dimensional scalar field, square the
+# relaxed values, and compute a global energy-like diagnostic. The same stencil
+# primitive used in the visual demo is domain-neutral matrix computation.
+
+task relax(
+    field: matrix<f32>[n, n]
+) -> smoothed: matrix<f32>[n, n] @auto {
+    stencil box_blur_3x3(field) -> smoothed;
+}
+
+task local_energy(
+    smoothed: matrix<f32>[n, n]
+) -> squared: matrix<f32>[n, n] @auto {
+    map square(smoothed) -> squared;
+}
+
+task total_energy(
+    squared: matrix<f32>[n, n]
+) -> total: f32 @auto {
+    reduce sum(squared) -> total;
+}
+
+task report(value: f32) @cpu {}
+
+pipeline field_relaxation {
+    relax -> local_energy -> total_energy -> report
+}
