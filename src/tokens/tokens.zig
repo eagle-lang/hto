@@ -82,6 +82,7 @@ pub const TokenKind = union(enum) {
     OnAuto,
 
     Task,
+    Fn,
     Map,
     Reduce,
     Matmul,
@@ -156,6 +157,7 @@ pub const TokenKind = union(enum) {
         .{ "@cpu", .OnCPU },
         .{ "@auto", .OnAuto },
         .{ "task", .Task },
+        .{ "fn", .Fn },
         .{ "pipeline", .Pipeline },
         .{ "map", .Map },
         .{ "reduce", .Reduce },
@@ -220,6 +222,7 @@ pub const TokenKind = union(enum) {
             .Array => "array",
             .Matrix => "matrix",
             .Task => "task",
+            .Fn => "fn",
             .RightBrace => "}",
             .LeftBrace => "{",
             .RightAngleBracket => ">",

@@ -13,12 +13,27 @@ pub const ParseErrors = error{
     ExpectedOperation,
     ExpectedType,
     ExpectedDimension,
+    ExpectedExpression,
+    ExpectedStatement,
     InvalidShape,
     EmptyPipeline,
     UnexpectedEOF,
     UnexpectedToken,
     OutOfMemory,
 };
+
+fn expressionSpan(expression: *const Ast.Expression) Ast.Span {
+    return switch (expression.*) {
+        .integer => |value| value.span,
+        .floating => |value| value.span,
+        .boolean => |value| value.span,
+        .name => |value| value.span,
+        .index => |value| value.span,
+        .unary => |value| value.span,
+        .binary => |value| value.span,
+        .call => |value| value.span,
+    };
+}
 
 pub const Parser = struct {
     tokens: std.ArrayList(Token),
@@ -41,6 +56,8 @@ pub const Parser = struct {
         while (!self.isAtEnd()) {
             if (self.match(.Task)) {
                 try declarations.append(self.allocator, .{ .task = try self.parseTask() });
+            } else if (self.match(.Fn)) {
+                try declarations.append(self.allocator, .{ .function = try self.parseFunction() });
             } else if (self.match(.Pipeline)) {
                 try declarations.append(self.allocator, .{ .pipeline = try self.parsePipeline() });
             } else {
@@ -49,6 +66,22 @@ pub const Parser = struct {
         }
 
         return .{ .declarations = try declarations.toOwnedSlice(self.allocator) };
+    }
+
+    fn parseFunction(self: *Parser) ParseErrors!Ast.FunctionDeclaration {
+        const name = try self.consumeIdentifier();
+        try self.consume(.LeftParenthesis);
+        const params = try self.parseParameters();
+        try self.consume(.RightParenthesis);
+        try self.consume(.Arrow);
+        const return_type = try self.parseType();
+        return .{
+            .name = name.Literal(),
+            .span = name.span(),
+            .params = params,
+            .return_type = return_type,
+            .body = try self.parseBlock(),
+        };
     }
 
     fn parseTask(self: *Parser) ParseErrors!Ast.TaskDeclaration {
@@ -65,10 +98,17 @@ pub const Parser = struct {
 
         try self.consume(.LeftBrace);
         var operations = try std.ArrayList(Ast.Operation).initCapacity(self.allocator, 0);
+        var statements = try std.ArrayList(*Ast.Statement).initCapacity(self.allocator, 0);
         while (!self.check(.RightBrace)) {
             if (self.isAtEnd()) return ParseErrors.UnexpectedEOF;
-            try operations.append(self.allocator, try self.parseOperation());
-            _ = self.match(.Semicolon);
+            if (self.check(.Map) or self.check(.Reduce) or self.check(.Matmul) or self.check(.Stencil)) {
+                if (statements.items.len != 0) return ParseErrors.UnexpectedToken;
+                try operations.append(self.allocator, try self.parseOperation());
+                _ = self.match(.Semicolon);
+            } else {
+                if (operations.items.len != 0) return ParseErrors.UnexpectedToken;
+                try statements.append(self.allocator, try self.parseStatement());
+            }
         }
         try self.consume(.RightBrace);
 
@@ -79,7 +119,192 @@ pub const Parser = struct {
             .output = output,
             .placement = placement,
             .operations = try operations.toOwnedSlice(self.allocator),
+            .body = if (statements.items.len == 0) null else .{
+                .statements = try statements.toOwnedSlice(self.allocator),
+                .span = task_span,
+            },
         };
+    }
+
+    fn parseStatement(self: *Parser) ParseErrors!*Ast.Statement {
+        if (self.match(.Let) or self.match(.Var)) {
+            const mutable = self.previous().Kind() == .Var;
+            const keyword_span = self.previous().span();
+            const name = try self.consumeIdentifier();
+            const declared_type = if (self.match(.Colon)) try self.parseType() else null;
+            try self.consume(.Equal);
+            const initializer = try self.parseExpression();
+            try self.consume(.Semicolon);
+            return self.allocStatement(.{ .variable = .{
+                .name = .{ .name = name.Literal(), .span = name.span() },
+                .mutable = mutable,
+                .declared_type = declared_type,
+                .initializer = initializer,
+                .span = keyword_span,
+            } });
+        }
+        if (self.match(.Parallel)) {
+            try self.consume(.For);
+            return self.parseFor(true, self.previous().span());
+        }
+        if (self.match(.For)) return self.parseFor(false, self.previous().span());
+        if (self.match(.If)) {
+            const span = self.previous().span();
+            const condition = try self.parseExpression();
+            const then_block = try self.parseBlock();
+            const else_block = if (self.match(.Else)) try self.parseBlock() else null;
+            return self.allocStatement(.{ .conditional = .{
+                .condition = condition,
+                .then_block = then_block,
+                .else_block = else_block,
+                .span = span,
+            } });
+        }
+        if (self.match(.Return)) {
+            const value = if (self.check(.Semicolon)) null else try self.parseExpression();
+            try self.consume(.Semicolon);
+            return self.allocStatement(.{ .return_value = value });
+        }
+        const expression = try self.parseExpression();
+        if (self.match(.Equal)) {
+            const value = try self.parseExpression();
+            try self.consume(.Semicolon);
+            return self.allocStatement(.{ .assignment = .{ .target = expression, .value = value, .span = expressionSpan(expression) } });
+        }
+        try self.consume(.Semicolon);
+        return self.allocStatement(.{ .expression = expression });
+    }
+
+    fn parseFor(self: *Parser, parallel: bool, span: Ast.Span) ParseErrors!*Ast.Statement {
+        const index = try self.consumeIdentifier();
+        try self.consume(.In);
+        const start = try self.parseExpression();
+        try self.consume(.DotDot);
+        const end = try self.parseExpression();
+        return self.allocStatement(.{ .loop = .{
+            .index = .{ .name = index.Literal(), .span = index.span() },
+            .start = start,
+            .end = end,
+            .parallel = parallel,
+            .body = try self.parseBlock(),
+            .span = span,
+        } });
+    }
+
+    fn parseBlock(self: *Parser) ParseErrors!Ast.Block {
+        try self.consume(.LeftBrace);
+        const span = self.previous().span();
+        var statements = try std.ArrayList(*Ast.Statement).initCapacity(self.allocator, 0);
+        while (!self.check(.RightBrace)) {
+            if (self.isAtEnd()) return ParseErrors.UnexpectedEOF;
+            try statements.append(self.allocator, try self.parseStatement());
+        }
+        try self.consume(.RightBrace);
+        return .{ .statements = try statements.toOwnedSlice(self.allocator), .span = span };
+    }
+
+    fn parseExpression(self: *Parser) ParseErrors!*Ast.Expression {
+        return self.parseComparison();
+    }
+
+    fn parseComparison(self: *Parser) ParseErrors!*Ast.Expression {
+        var expression = try self.parseTerm();
+        while (true) {
+            const operator: Ast.BinaryOperator = if (self.match(.EqualEqual)) .equal else if (self.match(.BangEqual)) .not_equal else if (self.match(.LeftAngleBracket)) .less else if (self.match(.LessEqual)) .less_equal else if (self.match(.RightAngleBracket)) .greater else if (self.match(.GreaterEqual)) .greater_equal else break;
+            const right = try self.parseTerm();
+            expression = try self.allocExpression(.{ .binary = .{ .left = expression, .operator = operator, .right = right, .span = expressionSpan(expression) } });
+        }
+        return expression;
+    }
+
+    fn parseTerm(self: *Parser) ParseErrors!*Ast.Expression {
+        var expression = try self.parseFactor();
+        while (true) {
+            const operator: Ast.BinaryOperator = if (self.match(.Plus)) .add else if (self.match(.Minus)) .subtract else break;
+            const right = try self.parseFactor();
+            expression = try self.allocExpression(.{ .binary = .{ .left = expression, .operator = operator, .right = right, .span = expressionSpan(expression) } });
+        }
+        return expression;
+    }
+
+    fn parseFactor(self: *Parser) ParseErrors!*Ast.Expression {
+        var expression = try self.parseUnary();
+        while (true) {
+            const operator: Ast.BinaryOperator = if (self.match(.Star)) .multiply else if (self.match(.Slash)) .divide else if (self.match(.Percent)) .remainder else break;
+            const right = try self.parseUnary();
+            expression = try self.allocExpression(.{ .binary = .{ .left = expression, .operator = operator, .right = right, .span = expressionSpan(expression) } });
+        }
+        return expression;
+    }
+
+    fn parseUnary(self: *Parser) ParseErrors!*Ast.Expression {
+        if (self.match(.Minus) or self.match(.Bang)) {
+            const token = self.previous();
+            return self.allocExpression(.{ .unary = .{ .operator = if (token.Kind() == .Minus) .negate else .logical_not, .operand = try self.parseUnary(), .span = token.span() } });
+        }
+        return self.parsePostfix();
+    }
+
+    fn parsePostfix(self: *Parser) ParseErrors!*Ast.Expression {
+        var expression = try self.parsePrimary();
+        while (true) {
+            if (self.match(.LeftParenthesis)) {
+                const callee = switch (expression.*) {
+                    .name => |name| name,
+                    else => return ParseErrors.UnexpectedToken,
+                };
+                var arguments = try std.ArrayList(*Ast.Expression).initCapacity(self.allocator, 0);
+                if (!self.check(.RightParenthesis)) {
+                    while (true) {
+                        try arguments.append(self.allocator, try self.parseExpression());
+                        if (!self.match(.Comma)) break;
+                    }
+                }
+                try self.consume(.RightParenthesis);
+                expression = try self.allocExpression(.{ .call = .{
+                    .callee = callee,
+                    .arguments = try arguments.toOwnedSlice(self.allocator),
+                    .span = callee.span,
+                } });
+                continue;
+            }
+            if (!self.match(.LeftSquareBracket)) break;
+            var indices = try std.ArrayList(*Ast.Expression).initCapacity(self.allocator, 1);
+            try indices.append(self.allocator, try self.parseExpression());
+            while (self.match(.Comma)) try indices.append(self.allocator, try self.parseExpression());
+            try self.consume(.RightSquareBracket);
+            expression = try self.allocExpression(.{ .index = .{ .base = expression, .indices = try indices.toOwnedSlice(self.allocator), .span = expressionSpan(expression) } });
+        }
+        return expression;
+    }
+
+    fn parsePrimary(self: *Parser) ParseErrors!*Ast.Expression {
+        const token = self.advance();
+        return switch (token.Kind()) {
+            .IntegerLiteral => self.allocExpression(.{ .integer = .{ .value = token.Literal(), .span = token.span() } }),
+            .FloatLiteral => self.allocExpression(.{ .floating = .{ .value = token.Literal(), .span = token.span() } }),
+            .True => self.allocExpression(.{ .boolean = .{ .value = true, .span = token.span() } }),
+            .False => self.allocExpression(.{ .boolean = .{ .value = false, .span = token.span() } }),
+            .Identifier => self.allocExpression(.{ .name = .{ .name = token.Literal(), .span = token.span() } }),
+            .LeftParenthesis => expression: {
+                const value = try self.parseExpression();
+                try self.consume(.RightParenthesis);
+                break :expression value;
+            },
+            else => ParseErrors.ExpectedExpression,
+        };
+    }
+
+    fn allocExpression(self: *Parser, value: Ast.Expression) ParseErrors!*Ast.Expression {
+        const expression = try self.allocator.create(Ast.Expression);
+        expression.* = value;
+        return expression;
+    }
+
+    fn allocStatement(self: *Parser, value: Ast.Statement) ParseErrors!*Ast.Statement {
+        const statement = try self.allocator.create(Ast.Statement);
+        statement.* = value;
+        return statement;
     }
 
     fn parseOperation(self: *Parser) ParseErrors!Ast.Operation {
@@ -314,6 +539,43 @@ test "Parser parses a schedulable task body" {
     try testing.expectEqualStrings("output", task.output.?.name);
     try testing.expectEqual(@as(usize, 2), task.operations[0].map.inputs.len);
     try testing.expect(task.placement.explicit == .gpu);
+}
+
+test "Parser builds structured programmable kernel statements" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const source =
+        "task saxpy(x: array<f32>[n], y: array<f32>[n], a: f32) -> output: array<f32>[n] @auto { " ++
+        "parallel for i in 0..n { let scaled: f32 = a * x[i]; if scaled > 0.0 { output[i] = scaled + y[i]; } else { output[i] = y[i]; } } }";
+    const lexer = try Lexer.init(allocator, source);
+    const parser = try Parser.init(allocator, lexer);
+    const program = try parser.parse();
+    const task = program.declarations[0].task;
+    try testing.expectEqual(@as(usize, 0), task.operations.len);
+    try testing.expect(task.body != null);
+    try testing.expectEqual(@as(usize, 1), task.body.?.statements.len);
+    const loop = task.body.?.statements[0].loop;
+    try testing.expect(loop.parallel);
+    try testing.expectEqualStrings("i", loop.index.name);
+    try testing.expectEqual(@as(usize, 2), loop.body.statements.len);
+}
+
+test "Parser builds pure function declarations and call expressions" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const lexer = try Lexer.init(
+        arena.allocator(),
+        "fn positive(value: f32) -> f32 { if value > 0.0 { return value; } else { return 0.0; } } " ++
+            "task apply(x: array<f32>[n]) -> out: array<f32>[n] { parallel for i in 0..n { out[i] = positive(x[i]); } }",
+    );
+    const parser = try Parser.init(arena.allocator(), lexer);
+    const program = try parser.parse();
+    try testing.expectEqual(@as(usize, 2), program.declarations.len);
+    try testing.expectEqualStrings("positive", program.declarations[0].function.name);
+    const assignment = program.declarations[1].task.body.?.statements[0].loop.body.statements[0].assignment;
+    try testing.expectEqualStrings("positive", assignment.value.call.callee.name);
+    try testing.expectEqual(@as(usize, 1), assignment.value.call.arguments.len);
 }
 
 test "Parser preserves symbolic array and matrix dimensions" {

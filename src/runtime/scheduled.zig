@@ -4,6 +4,7 @@ const Scheduler = @import("../scheduler/scheduler.zig");
 const Cpu = @import("cpu.zig");
 const Llvm = @import("llvm.zig");
 const Metal = @import("metal.zig");
+const Ast = @import("../ast/ast.zig");
 
 pub const TaskTiming = struct {
     task: []const u8,
@@ -81,6 +82,69 @@ pub fn execute(
     for (pipeline.tasks, plan.assignments) |task_id, assignment| {
         if (task_id != assignment.task_id) return error.InvalidSchedulePlan;
         const task = graph.taskById(task_id);
+        if (task.structured_body != null) {
+            const output_id = task.output orelse return error.UnsupportedSourceTask;
+            const output_index: usize = @intCast(output_id);
+            switch (assignment.device) {
+                .cpu => {
+                    for (task.inputs) |buffer_id| try ensureHost(
+                        allocator,
+                        io,
+                        graph,
+                        buffer_id,
+                        states,
+                        values,
+                        metal_session,
+                        &residency_metrics,
+                    );
+                    const elapsed_ns = try llvm_session.runStructuredTask(allocator, graph, task, values);
+                    if (states[output_index].gpu) |*gpu_buffer| gpu_buffer.deinit();
+                    states[output_index].gpu = null;
+                    states[output_index].host = values[output_index];
+                    states[output_index].element_count = valueElementCount(values[output_index] orelse return error.MissingValue);
+                    states[output_index].residency = .host_only;
+                    cpu_kernel_ns += elapsed_ns;
+                    try timings.append(allocator, .{ .task = task.name, .device = .cpu, .host_ns = elapsed_ns, .device_ns = elapsed_ns });
+                },
+                .gpu => {
+                    const symbol = try allocator.dupeZ(u8, task.name);
+                    const input_buffers = try allocator.alloc(Metal.Buffer, task.inputs.len);
+                    var dispatch_length: ?usize = null;
+                    for (task.inputs, input_buffers) |buffer_id, *input_buffer| {
+                        input_buffer.* = try ensureGpu(io, buffer_id, states, metal_session, &residency_metrics);
+                        const count = states[@intCast(buffer_id)].element_count;
+                        if (count > 1) {
+                            if (dispatch_length) |expected| {
+                                if (expected != count) return error.MismatchedLengths;
+                            } else dispatch_length = count;
+                        }
+                    }
+                    const length = dispatch_length orelse return error.UnresolvedShape;
+                    if (states[output_index].gpu) |*old_buffer| old_buffer.deinit();
+                    const output_scalar = containerScalar(graph.bufferById(output_id).type_expr) orelse return error.UnsupportedType;
+                    const allocation_start = std.Io.Clock.Timestamp.now(io, .awake);
+                    states[output_index].gpu = try metal_session.createTypedBuffer(output_scalar, length);
+                    residency_metrics.buffer_allocation_ns += elapsed(allocation_start, io);
+                    residency_metrics.metal_buffer_allocations += 1;
+                    states[output_index].host = null;
+                    states[output_index].element_count = length;
+                    states[output_index].residency = .gpu_only;
+                    values[output_index] = null;
+                    const timing = try metal_session.runBuffers(
+                        allocator,
+                        symbol,
+                        input_buffers,
+                        states[output_index].gpu.?,
+                        length,
+                        false,
+                    );
+                    gpu_host_ns += timing.host_ns;
+                    gpu_device_ns += timing.gpu_ns;
+                    try timings.append(allocator, .{ .task = task.name, .device = .gpu, .host_ns = timing.host_ns, .device_ns = timing.gpu_ns });
+                },
+            }
+            continue;
+        }
         if (task.operations.len == 0) {
             if (task.output != null) return error.UnsupportedSourceTask;
             continue;
@@ -332,6 +396,19 @@ fn valueElementCount(value: Cpu.Value) usize {
         .i32_scalar => 1,
         .u32_array => |array| array.len,
         .u32_scalar => 1,
+        .i64_array => |array| array.len,
+        .i64_scalar => 1,
+        .u64_array => |array| array.len,
+        .u64_scalar => 1,
+        .f64_array => |array| array.len,
+        .f64_scalar => 1,
+    };
+}
+
+fn containerScalar(type_expression: Ast.TypeExpression) ?Ast.ScalarType {
+    return switch (type_expression) {
+        .scalar => |scalar| scalar,
+        .array, .matrix => |child| containerScalar(child.*),
     };
 }
 

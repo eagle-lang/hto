@@ -1,5 +1,6 @@
 const std = @import("std");
 const GraphIR = @import("../ir/tir.zig");
+const Ast = @import("../ast/ast.zig");
 
 /// Runtime values supported by the first CPU correctness backend. Extending
 /// this union alongside typed kernels is preferable to erasing values to bytes.
@@ -10,6 +11,294 @@ pub const Value = union(enum) {
     i32_scalar: i32,
     u32_array: []u32,
     u32_scalar: u32,
+    i64_array: []i64,
+    i64_scalar: i64,
+    u64_array: []u64,
+    u64_scalar: u64,
+    f64_array: []f64,
+    f64_scalar: f64,
+};
+
+const RuntimeScalar = union(enum) {
+    boolean: bool,
+    i32: i32,
+    u32: u32,
+    f32: f32,
+    i64: i64,
+    u64: u64,
+    f64: f64,
+
+    fn asBool(self: RuntimeScalar) ExecuteError!bool {
+        return switch (self) {
+            .boolean => |value| value,
+            else => ExecuteError.InvalidStructuredKernel,
+        };
+    }
+
+    fn asIndex(self: RuntimeScalar) ExecuteError!usize {
+        return switch (self) {
+            .i32 => |value| if (value >= 0) @intCast(value) else ExecuteError.IndexOutOfBounds,
+            .u32 => |value| @intCast(value),
+            .i64 => |value| if (value >= 0) std.math.cast(usize, value) orelse ExecuteError.IndexOutOfBounds else ExecuteError.IndexOutOfBounds,
+            .u64 => |value| std.math.cast(usize, value) orelse ExecuteError.IndexOutOfBounds,
+            else => ExecuteError.InvalidStructuredKernel,
+        };
+    }
+};
+
+const RuntimeBinding = union(enum) {
+    scalar: RuntimeScalar,
+    buffer: GraphIR.BufferId,
+    dimension: usize,
+};
+
+const StructuredContext = struct {
+    allocator: std.mem.Allocator,
+    graph: GraphIR.ProgramIR,
+    task: GraphIR.TaskIR,
+    values: []?Value,
+    bindings: std.StringHashMap(RuntimeBinding),
+
+    fn init(allocator: std.mem.Allocator, graph: GraphIR.ProgramIR, task: GraphIR.TaskIR, values: []?Value) StructuredContext {
+        return .{ .allocator = allocator, .graph = graph, .task = task, .values = values, .bindings = std.StringHashMap(RuntimeBinding).init(allocator) };
+    }
+
+    fn bindTaskInputs(self: *StructuredContext) ExecuteError!void {
+        for (self.task.inputs, 0..) |buffer_id, index| {
+            const name = if (index < self.task.input_names.len) self.task.input_names[index] else self.graph.bufferById(buffer_id).name;
+            const value = self.values[@intCast(buffer_id)] orelse return ExecuteError.MissingValue;
+            switch (value) {
+                .f32_scalar => |scalar| try self.bindings.put(name, .{ .scalar = .{ .f32 = scalar } }),
+                .i32_scalar => |scalar| try self.bindings.put(name, .{ .scalar = .{ .i32 = scalar } }),
+                .u32_scalar => |scalar| try self.bindings.put(name, .{ .scalar = .{ .u32 = scalar } }),
+                .i64_scalar => |scalar| try self.bindings.put(name, .{ .scalar = .{ .i64 = scalar } }),
+                .u64_scalar => |scalar| try self.bindings.put(name, .{ .scalar = .{ .u64 = scalar } }),
+                .f64_scalar => |scalar| try self.bindings.put(name, .{ .scalar = .{ .f64 = scalar } }),
+                else => try self.bindings.put(name, .{ .buffer = buffer_id }),
+            }
+            try self.bindShape(self.graph.bufferById(buffer_id).shape, valueLength(value));
+        }
+    }
+
+    fn bindShape(self: *StructuredContext, shape: Ast.Shape, element_count: usize) ExecuteError!void {
+        switch (shape) {
+            .array => |dimension| try self.bindDimension(dimension, element_count),
+            .matrix => |matrix| {
+                if (dimensionName(matrix.rows)) |row_name| if (dimensionName(matrix.columns)) |column_name| {
+                    if (std.mem.eql(u8, row_name, column_name)) {
+                        const side = exactSquareRoot(element_count) orelse return ExecuteError.UnresolvedShape;
+                        try self.bindings.put(row_name, .{ .dimension = side });
+                    }
+                };
+                const rows = try self.resolveDimensionOptional(matrix.rows);
+                const columns = try self.resolveDimensionOptional(matrix.columns);
+                if (rows) |resolved_rows| if (columns == null and element_count % resolved_rows == 0)
+                    try self.bindDimension(matrix.columns, element_count / resolved_rows);
+                if (columns) |resolved_columns| if (rows == null and element_count % resolved_columns == 0)
+                    try self.bindDimension(matrix.rows, element_count / resolved_columns);
+            },
+            else => {},
+        }
+    }
+
+    fn bindDimension(self: *StructuredContext, dimension: Ast.Dimension, value: usize) ExecuteError!void {
+        switch (dimension) {
+            .constant => |constant| if (constant != value) return ExecuteError.MismatchedLengths,
+            .symbolic => |name| {
+                if (self.bindings.get(name)) |existing| switch (existing) {
+                    .dimension => |bound| if (bound != value) return ExecuteError.MismatchedLengths,
+                    else => return ExecuteError.InvalidStructuredKernel,
+                } else try self.bindings.put(name, .{ .dimension = value });
+            },
+        }
+    }
+
+    fn allocateOutput(self: *StructuredContext) ExecuteError!void {
+        const output_id = self.task.output orelse return;
+        const buffer = self.graph.bufferById(output_id);
+        const element_count = try self.resolveShapeSize(buffer.shape);
+        const scalar = containerScalar(buffer.type_expr) orelse return ExecuteError.UnsupportedType;
+        self.values[@intCast(output_id)] = switch (scalar) {
+            .f32 => if (buffer.shape == .scalar) .{ .f32_scalar = 0 } else .{ .f32_array = try self.allocator.alloc(f32, element_count) },
+            .i32 => if (buffer.shape == .scalar) .{ .i32_scalar = 0 } else .{ .i32_array = try self.allocator.alloc(i32, element_count) },
+            .u32 => if (buffer.shape == .scalar) .{ .u32_scalar = 0 } else .{ .u32_array = try self.allocator.alloc(u32, element_count) },
+            .i64 => if (buffer.shape == .scalar) .{ .i64_scalar = 0 } else .{ .i64_array = try self.allocator.alloc(i64, element_count) },
+            .u64 => if (buffer.shape == .scalar) .{ .u64_scalar = 0 } else .{ .u64_array = try self.allocator.alloc(u64, element_count) },
+            .f64 => if (buffer.shape == .scalar) .{ .f64_scalar = 0 } else .{ .f64_array = try self.allocator.alloc(f64, element_count) },
+            else => return ExecuteError.UnsupportedType,
+        };
+        try self.bindings.put(buffer.name, .{ .buffer = output_id });
+    }
+
+    fn resolveShapeSize(self: *StructuredContext, shape: Ast.Shape) ExecuteError!usize {
+        return switch (shape) {
+            .scalar => 1,
+            .array => |dimension| try self.resolveDimension(dimension),
+            .matrix => |matrix| std.math.mul(usize, try self.resolveDimension(matrix.rows), try self.resolveDimension(matrix.columns)) catch ExecuteError.UnresolvedShape,
+            .dynamic_array, .dynamic_matrix => firstContainerLength(self.task, self.values) orelse ExecuteError.UnresolvedShape,
+        };
+    }
+
+    fn resolveDimension(self: *StructuredContext, dimension: Ast.Dimension) ExecuteError!usize {
+        return (try self.resolveDimensionOptional(dimension)) orelse ExecuteError.UnresolvedShape;
+    }
+
+    fn resolveDimensionOptional(self: *StructuredContext, dimension: Ast.Dimension) ExecuteError!?usize {
+        return switch (dimension) {
+            .constant => |value| @intCast(value),
+            .symbolic => |name| if (self.bindings.get(name)) |binding| switch (binding) {
+                .dimension => |value| value,
+                else => ExecuteError.InvalidStructuredKernel,
+            } else null,
+        };
+    }
+
+    fn executeBlock(self: *StructuredContext, block: Ast.Block) ExecuteError!void {
+        for (block.statements) |statement| try self.executeStatement(statement.*);
+    }
+
+    fn executeStatement(self: *StructuredContext, statement: Ast.Statement) ExecuteError!void {
+        switch (statement) {
+            .variable => |variable| try self.bindings.put(variable.name.name, .{ .scalar = try self.evaluate(variable.initializer.*) }),
+            .assignment => |assignment| try self.assign(assignment.target.*, try self.evaluate(assignment.value.*)),
+            .conditional => |conditional| {
+                if (try (try self.evaluate(conditional.condition.*)).asBool()) try self.executeBlock(conditional.then_block) else if (conditional.else_block) |else_block| try self.executeBlock(else_block);
+            },
+            .loop => |loop| {
+                const start = try (try self.evaluate(loop.start.*)).asIndex();
+                const end = try (try self.evaluate(loop.end.*)).asIndex();
+                var index = start;
+                while (index < end) : (index += 1) {
+                    try self.bindings.put(loop.index.name, .{ .scalar = .{ .u32 = @intCast(index) } });
+                    try self.executeBlock(loop.body);
+                }
+                _ = self.bindings.remove(loop.index.name);
+            },
+            .return_value => |expression| if (expression) |value| {
+                const output_id = self.task.output orelse return ExecuteError.InvalidStructuredKernel;
+                try setScalarValue(&self.values[@intCast(output_id)].?, try self.evaluate(value.*));
+            },
+            .expression => |expression| _ = try self.evaluate(expression.*),
+        }
+    }
+
+    fn assign(self: *StructuredContext, target: Ast.Expression, scalar: RuntimeScalar) ExecuteError!void {
+        switch (target) {
+            .name => |name| {
+                if (self.bindings.getPtr(name.name)) |binding| switch (binding.*) {
+                    .scalar => binding.* = .{ .scalar = scalar },
+                    .buffer => |buffer_id| try setScalarValue(&self.values[@intCast(buffer_id)].?, scalar),
+                    else => return ExecuteError.InvalidStructuredKernel,
+                } else return ExecuteError.InvalidStructuredKernel;
+            },
+            .index => |index| {
+                const buffer_id = try self.indexBuffer(index);
+                const offset = try self.indexOffset(buffer_id, index.indices);
+                try setArrayValue(&self.values[@intCast(buffer_id)].?, offset, scalar);
+            },
+            else => return ExecuteError.InvalidStructuredKernel,
+        }
+    }
+
+    fn evaluate(self: *StructuredContext, expression: Ast.Expression) ExecuteError!RuntimeScalar {
+        return switch (expression) {
+            .integer => |literal| .{ .i32 = std.fmt.parseInt(i32, literal.value, 10) catch return ExecuteError.InvalidStructuredKernel },
+            .floating => |literal| .{ .f32 = std.fmt.parseFloat(f32, literal.value) catch return ExecuteError.InvalidStructuredKernel },
+            .boolean => |literal| .{ .boolean = literal.value },
+            .name => |name| try self.readName(name.name),
+            .index => |index| try self.readIndex(index),
+            .unary => |unary| try evalUnary(unary.operator, try self.evaluate(unary.operand.*)),
+            .binary => |binary| try evalBinary(try self.evaluate(binary.left.*), binary.operator, try self.evaluate(binary.right.*)),
+            .call => |call| try self.evaluateCall(call),
+        };
+    }
+
+    fn evaluateCall(self: *StructuredContext, call: Ast.CallExpression) ExecuteError!RuntimeScalar {
+        var function: ?Ast.FunctionDeclaration = null;
+        for (self.graph.functions) |candidate| if (std.mem.eql(u8, candidate.name, call.callee.name)) {
+            function = candidate;
+            break;
+        };
+        const declaration = function orelse return ExecuteError.InvalidStructuredKernel;
+        if (declaration.params.len != call.arguments.len) return ExecuteError.InvalidStructuredKernel;
+        var child = StructuredContext.init(self.allocator, self.graph, self.task, self.values);
+        for (declaration.params, call.arguments) |parameter, argument| {
+            const argument_value = try self.evaluate(argument.*);
+            try child.bindings.put(parameter.name, .{ .scalar = argument_value });
+        }
+        return (try child.executeFunctionBlock(declaration.body)) orelse ExecuteError.InvalidStructuredKernel;
+    }
+
+    fn executeFunctionBlock(self: *StructuredContext, block: Ast.Block) ExecuteError!?RuntimeScalar {
+        for (block.statements) |statement| switch (statement.*) {
+            .variable => |variable| try self.bindings.put(variable.name.name, .{ .scalar = try self.evaluate(variable.initializer.*) }),
+            .assignment => |assignment| try self.assign(assignment.target.*, try self.evaluate(assignment.value.*)),
+            .conditional => |conditional| {
+                const selected = if (try (try self.evaluate(conditional.condition.*)).asBool())
+                    conditional.then_block
+                else if (conditional.else_block) |alternative|
+                    alternative
+                else
+                    continue;
+                if (try self.executeFunctionBlock(selected)) |value| return value;
+            },
+            .loop => |loop| {
+                if (loop.parallel) return ExecuteError.InvalidStructuredKernel;
+                const start = try (try self.evaluate(loop.start.*)).asIndex();
+                const end = try (try self.evaluate(loop.end.*)).asIndex();
+                var index = start;
+                while (index < end) : (index += 1) {
+                    try self.bindings.put(loop.index.name, .{ .scalar = .{ .u32 = @intCast(index) } });
+                    if (try self.executeFunctionBlock(loop.body)) |value| return value;
+                }
+                _ = self.bindings.remove(loop.index.name);
+            },
+            .return_value => |expression| return if (expression) |value| try self.evaluate(value.*) else ExecuteError.InvalidStructuredKernel,
+            .expression => |expression| _ = try self.evaluate(expression.*),
+        };
+        return null;
+    }
+
+    fn readName(self: *StructuredContext, name: []const u8) ExecuteError!RuntimeScalar {
+        const binding = self.bindings.get(name) orelse return ExecuteError.InvalidStructuredKernel;
+        return switch (binding) {
+            .scalar => |scalar| scalar,
+            .dimension => |value| .{ .u32 = @intCast(value) },
+            .buffer => |buffer_id| scalarFromValue(self.values[@intCast(buffer_id)] orelse return ExecuteError.MissingValue),
+        };
+    }
+
+    fn readIndex(self: *StructuredContext, index: Ast.IndexExpression) ExecuteError!RuntimeScalar {
+        const buffer_id = try self.indexBuffer(index);
+        return arrayValueAt(self.values[@intCast(buffer_id)] orelse return ExecuteError.MissingValue, try self.indexOffset(buffer_id, index.indices));
+    }
+
+    fn indexBuffer(self: *StructuredContext, index: Ast.IndexExpression) ExecuteError!GraphIR.BufferId {
+        const name = switch (index.base.*) {
+            .name => |name| name.name,
+            else => return ExecuteError.InvalidStructuredKernel,
+        };
+        return switch (self.bindings.get(name) orelse return ExecuteError.InvalidStructuredKernel) {
+            .buffer => |id| id,
+            else => ExecuteError.InvalidStructuredKernel,
+        };
+    }
+
+    fn indexOffset(self: *StructuredContext, buffer_id: GraphIR.BufferId, indices: []const *Ast.Expression) ExecuteError!usize {
+        const buffer = self.graph.bufferById(buffer_id);
+        if (indices.len == 1) return (try self.evaluate(indices[0].*)).asIndex();
+        if (indices.len == 2) {
+            const row = try (try self.evaluate(indices[0].*)).asIndex();
+            const column = try (try self.evaluate(indices[1].*)).asIndex();
+            const shape = switch (buffer.shape) {
+                .matrix => |shape| shape,
+                else => return ExecuteError.InvalidStructuredKernel,
+            };
+            const columns = try self.resolveDimension(shape.columns);
+            return std.math.add(usize, std.math.mul(usize, row, columns) catch return ExecuteError.IndexOutOfBounds, column) catch ExecuteError.IndexOutOfBounds;
+        }
+        return ExecuteError.InvalidStructuredKernel;
+    }
 };
 
 pub const Input = struct {
@@ -33,6 +322,9 @@ pub const ExecuteError = error{
     MissingValue,
     MismatchedLengths,
     UnresolvedShape,
+    DivisionByZero,
+    IndexOutOfBounds,
+    InvalidStructuredKernel,
     OutOfMemory,
 };
 
@@ -80,6 +372,10 @@ pub const Interpreter = struct {
 
         for (pipeline.tasks) |task_id| {
             const task = graph.taskById(task_id);
+            if (task.structured_body) |body| {
+                try self.executeStructuredTask(graph, task, body, values);
+                continue;
+            }
             if (task.operations.len == 0) {
                 if (task.output != null) return ExecuteError.UnsupportedSourceTask;
                 continue;
@@ -104,6 +400,7 @@ pub const Interpreter = struct {
         values: []?Value,
     ) ExecuteError!void {
         switch (operation.kind) {
+            .structured => return ExecuteError.InvalidStructuredKernel,
             .map => {
                 const first = values[@intCast(operation.inputs[0])] orelse return ExecuteError.MissingValue;
                 values[@intCast(operation.output)] = switch (first) {
@@ -150,6 +447,22 @@ pub const Interpreter = struct {
                 };
             },
         }
+    }
+
+    /// Executes a user-authored kernel as the deterministic CPU oracle. A
+    /// `parallel for` has ordinary sequential loop semantics here; LLVM and
+    /// Metal may parallelize the same loop only after semantic race checks.
+    fn executeStructuredTask(
+        self: *Interpreter,
+        graph: GraphIR.ProgramIR,
+        task: GraphIR.TaskIR,
+        body: Ast.Block,
+        values: []?Value,
+    ) ExecuteError!void {
+        var context = StructuredContext.init(self.allocator, graph, task, values);
+        try context.bindTaskInputs();
+        try context.allocateOutput();
+        try context.executeBlock(body);
     }
 
     fn fusedMapF32(self: *Interpreter, operation: GraphIR.OperationIR, values: []?Value, length: usize) ExecuteError![]f32 {
@@ -323,6 +636,279 @@ pub const Interpreter = struct {
         return output;
     }
 };
+
+fn dimensionName(dimension: Ast.Dimension) ?[]const u8 {
+    return switch (dimension) {
+        .symbolic => |name| name,
+        .constant => null,
+    };
+}
+
+fn valueLength(value: Value) usize {
+    return switch (value) {
+        .f32_array => |array| array.len,
+        .i32_array => |array| array.len,
+        .u32_array => |array| array.len,
+        .i64_array => |array| array.len,
+        .u64_array => |array| array.len,
+        .f64_array => |array| array.len,
+        else => 1,
+    };
+}
+
+fn firstContainerLength(task: GraphIR.TaskIR, values: []?Value) ?usize {
+    for (task.inputs) |input| if (values[@intCast(input)]) |value| switch (value) {
+        .f32_array => |array| return array.len,
+        .i32_array => |array| return array.len,
+        .u32_array => |array| return array.len,
+        .i64_array => |array| return array.len,
+        .u64_array => |array| return array.len,
+        .f64_array => |array| return array.len,
+        else => {},
+    };
+    return null;
+}
+
+fn scalarFromValue(value: Value) ExecuteError!RuntimeScalar {
+    return switch (value) {
+        .f32_scalar => |scalar| .{ .f32 = scalar },
+        .i32_scalar => |scalar| .{ .i32 = scalar },
+        .u32_scalar => |scalar| .{ .u32 = scalar },
+        .i64_scalar => |scalar| .{ .i64 = scalar },
+        .u64_scalar => |scalar| .{ .u64 = scalar },
+        .f64_scalar => |scalar| .{ .f64 = scalar },
+        else => ExecuteError.InvalidStructuredKernel,
+    };
+}
+
+fn arrayValueAt(value: Value, index: usize) ExecuteError!RuntimeScalar {
+    return switch (value) {
+        .f32_array => |array| if (index < array.len) .{ .f32 = array[index] } else ExecuteError.IndexOutOfBounds,
+        .i32_array => |array| if (index < array.len) .{ .i32 = array[index] } else ExecuteError.IndexOutOfBounds,
+        .u32_array => |array| if (index < array.len) .{ .u32 = array[index] } else ExecuteError.IndexOutOfBounds,
+        .i64_array => |array| if (index < array.len) .{ .i64 = array[index] } else ExecuteError.IndexOutOfBounds,
+        .u64_array => |array| if (index < array.len) .{ .u64 = array[index] } else ExecuteError.IndexOutOfBounds,
+        .f64_array => |array| if (index < array.len) .{ .f64 = array[index] } else ExecuteError.IndexOutOfBounds,
+        else => ExecuteError.InvalidStructuredKernel,
+    };
+}
+
+fn setArrayValue(value: *Value, index: usize, scalar: RuntimeScalar) ExecuteError!void {
+    switch (value.*) {
+        .f32_array => |array| {
+            if (index >= array.len) return ExecuteError.IndexOutOfBounds;
+            array[index] = try scalarToF32(scalar);
+        },
+        .i32_array => |array| {
+            if (index >= array.len) return ExecuteError.IndexOutOfBounds;
+            array[index] = try scalarToI32(scalar);
+        },
+        .u32_array => |array| {
+            if (index >= array.len) return ExecuteError.IndexOutOfBounds;
+            array[index] = try scalarToU32(scalar);
+        },
+        .i64_array => |array| {
+            if (index >= array.len) return ExecuteError.IndexOutOfBounds;
+            array[index] = try scalarToI64(scalar);
+        },
+        .u64_array => |array| {
+            if (index >= array.len) return ExecuteError.IndexOutOfBounds;
+            array[index] = try scalarToU64(scalar);
+        },
+        .f64_array => |array| {
+            if (index >= array.len) return ExecuteError.IndexOutOfBounds;
+            array[index] = try scalarToF64(scalar);
+        },
+        else => return ExecuteError.InvalidStructuredKernel,
+    }
+}
+
+fn setScalarValue(value: *Value, scalar: RuntimeScalar) ExecuteError!void {
+    switch (value.*) {
+        .f32_scalar => value.* = .{ .f32_scalar = try scalarToF32(scalar) },
+        .i32_scalar => value.* = .{ .i32_scalar = try scalarToI32(scalar) },
+        .u32_scalar => value.* = .{ .u32_scalar = try scalarToU32(scalar) },
+        .i64_scalar => value.* = .{ .i64_scalar = try scalarToI64(scalar) },
+        .u64_scalar => value.* = .{ .u64_scalar = try scalarToU64(scalar) },
+        .f64_scalar => value.* = .{ .f64_scalar = try scalarToF64(scalar) },
+        else => return ExecuteError.InvalidStructuredKernel,
+    }
+}
+
+fn scalarToF32(value: RuntimeScalar) ExecuteError!f32 {
+    return switch (value) {
+        .f32 => |v| v,
+        .i32 => |v| @floatFromInt(v),
+        .u32 => |v| @floatFromInt(v),
+        .i64 => |v| @floatFromInt(v),
+        .u64 => |v| @floatFromInt(v),
+        else => ExecuteError.InvalidStructuredKernel,
+    };
+}
+
+fn scalarToI32(value: RuntimeScalar) ExecuteError!i32 {
+    return switch (value) {
+        .i32 => |v| v,
+        .u32 => |v| std.math.cast(i32, v) orelse return ExecuteError.InvalidStructuredKernel,
+        else => ExecuteError.InvalidStructuredKernel,
+    };
+}
+
+fn scalarToU32(value: RuntimeScalar) ExecuteError!u32 {
+    return switch (value) {
+        .u32 => |v| v,
+        .i32 => |v| std.math.cast(u32, v) orelse return ExecuteError.InvalidStructuredKernel,
+        else => ExecuteError.InvalidStructuredKernel,
+    };
+}
+
+fn scalarToI64(value: RuntimeScalar) ExecuteError!i64 {
+    return switch (value) {
+        .i64 => |v| v,
+        .i32 => |v| v,
+        .u32 => |v| v,
+        .u64 => |v| std.math.cast(i64, v) orelse return ExecuteError.InvalidStructuredKernel,
+        else => ExecuteError.InvalidStructuredKernel,
+    };
+}
+
+fn scalarToU64(value: RuntimeScalar) ExecuteError!u64 {
+    return switch (value) {
+        .u64 => |v| v,
+        .u32 => |v| v,
+        .i32 => |v| std.math.cast(u64, v) orelse return ExecuteError.InvalidStructuredKernel,
+        .i64 => |v| std.math.cast(u64, v) orelse return ExecuteError.InvalidStructuredKernel,
+        else => ExecuteError.InvalidStructuredKernel,
+    };
+}
+
+fn scalarToF64(value: RuntimeScalar) ExecuteError!f64 {
+    return switch (value) {
+        .f64 => |v| v,
+        .f32 => |v| v,
+        .i32 => |v| @floatFromInt(v),
+        .u32 => |v| @floatFromInt(v),
+        .i64 => |v| @floatFromInt(v),
+        .u64 => |v| @floatFromInt(v),
+        else => ExecuteError.InvalidStructuredKernel,
+    };
+}
+
+fn evalUnary(operator: Ast.UnaryOperator, operand: RuntimeScalar) ExecuteError!RuntimeScalar {
+    return switch (operator) {
+        .logical_not => .{ .boolean = !(try operand.asBool()) },
+        .negate => switch (operand) {
+            .f32 => |value| .{ .f32 = -value },
+            .i32 => |value| .{ .i32 = -%value },
+            .f64 => |value| .{ .f64 = -value },
+            .i64 => |value| .{ .i64 = -%value },
+            else => ExecuteError.InvalidStructuredKernel,
+        },
+    };
+}
+
+fn evalBinary(left: RuntimeScalar, operator: Ast.BinaryOperator, right: RuntimeScalar) ExecuteError!RuntimeScalar {
+    if (left == .f64 or right == .f64) {
+        const a = try scalarToF64(left);
+        const b = try scalarToF64(right);
+        return switch (operator) {
+            .add => .{ .f64 = a + b },
+            .subtract => .{ .f64 = a - b },
+            .multiply => .{ .f64 = a * b },
+            .divide => if (b != 0) .{ .f64 = a / b } else ExecuteError.DivisionByZero,
+            .remainder => if (b != 0) .{ .f64 = @mod(a, b) } else ExecuteError.DivisionByZero,
+            .equal => .{ .boolean = a == b },
+            .not_equal => .{ .boolean = a != b },
+            .less => .{ .boolean = a < b },
+            .less_equal => .{ .boolean = a <= b },
+            .greater => .{ .boolean = a > b },
+            .greater_equal => .{ .boolean = a >= b },
+        };
+    }
+    if (left == .f32 or right == .f32) {
+        const a = try scalarToF32(left);
+        const b = try scalarToF32(right);
+        return switch (operator) {
+            .add => .{ .f32 = a + b },
+            .subtract => .{ .f32 = a - b },
+            .multiply => .{ .f32 = a * b },
+            .divide => if (b != 0) .{ .f32 = a / b } else ExecuteError.DivisionByZero,
+            .remainder => if (b != 0) .{ .f32 = @mod(a, b) } else ExecuteError.DivisionByZero,
+            .equal => .{ .boolean = a == b },
+            .not_equal => .{ .boolean = a != b },
+            .less => .{ .boolean = a < b },
+            .less_equal => .{ .boolean = a <= b },
+            .greater => .{ .boolean = a > b },
+            .greater_equal => .{ .boolean = a >= b },
+        };
+    }
+    if (left == .u32 and right == .u32) {
+        const a = left.u32;
+        const b = right.u32;
+        return switch (operator) {
+            .add => .{ .u32 = a +% b },
+            .subtract => .{ .u32 = a -% b },
+            .multiply => .{ .u32 = a *% b },
+            .divide => if (b != 0) .{ .u32 = a / b } else ExecuteError.DivisionByZero,
+            .remainder => if (b != 0) .{ .u32 = a % b } else ExecuteError.DivisionByZero,
+            .equal => .{ .boolean = a == b },
+            .not_equal => .{ .boolean = a != b },
+            .less => .{ .boolean = a < b },
+            .less_equal => .{ .boolean = a <= b },
+            .greater => .{ .boolean = a > b },
+            .greater_equal => .{ .boolean = a >= b },
+        };
+    }
+    if (left == .u64 and right == .u64) {
+        const a = left.u64;
+        const b = right.u64;
+        return switch (operator) {
+            .add => .{ .u64 = a +% b },
+            .subtract => .{ .u64 = a -% b },
+            .multiply => .{ .u64 = a *% b },
+            .divide => if (b != 0) .{ .u64 = a / b } else ExecuteError.DivisionByZero,
+            .remainder => if (b != 0) .{ .u64 = a % b } else ExecuteError.DivisionByZero,
+            .equal => .{ .boolean = a == b },
+            .not_equal => .{ .boolean = a != b },
+            .less => .{ .boolean = a < b },
+            .less_equal => .{ .boolean = a <= b },
+            .greater => .{ .boolean = a > b },
+            .greater_equal => .{ .boolean = a >= b },
+        };
+    }
+    if (left == .i64 or right == .i64) {
+        const a = try scalarToI64(left);
+        const b = try scalarToI64(right);
+        return switch (operator) {
+            .add => .{ .i64 = a +% b },
+            .subtract => .{ .i64 = a -% b },
+            .multiply => .{ .i64 = a *% b },
+            .divide => if (b != 0) .{ .i64 = @divTrunc(a, b) } else ExecuteError.DivisionByZero,
+            .remainder => if (b != 0) .{ .i64 = @rem(a, b) } else ExecuteError.DivisionByZero,
+            .equal => .{ .boolean = a == b },
+            .not_equal => .{ .boolean = a != b },
+            .less => .{ .boolean = a < b },
+            .less_equal => .{ .boolean = a <= b },
+            .greater => .{ .boolean = a > b },
+            .greater_equal => .{ .boolean = a >= b },
+        };
+    }
+    const a = try scalarToI32(left);
+    const b = try scalarToI32(right);
+    return switch (operator) {
+        .add => .{ .i32 = a +% b },
+        .subtract => .{ .i32 = a -% b },
+        .multiply => .{ .i32 = a *% b },
+        .divide => if (b != 0) .{ .i32 = @divTrunc(a, b) } else ExecuteError.DivisionByZero,
+        .remainder => if (b != 0) .{ .i32 = @rem(a, b) } else ExecuteError.DivisionByZero,
+        .equal => .{ .boolean = a == b },
+        .not_equal => .{ .boolean = a != b },
+        .less => .{ .boolean = a < b },
+        .less_equal => .{ .boolean = a <= b },
+        .greater => .{ .boolean = a > b },
+        .greater_equal => .{ .boolean = a >= b },
+    };
+}
 
 fn fusedSourceF32(operation: GraphIR.OperationIR, values: []?Value, steps: []const f32, source: GraphIR.FusedValueSource, index: usize, length: usize) ExecuteError!f32 {
     return switch (source) {
@@ -642,6 +1228,27 @@ fn parseInputTyped(
             try validateElementCount(shape, slice.len);
             break :value if (shape == .scalar) .{ .u32_scalar = slice[0] } else .{ .u32_array = slice };
         },
+        .i64 => value: {
+            var values = try std.ArrayList(i64).initCapacity(allocator, 0);
+            while (items.next()) |item| try values.append(allocator, std.fmt.parseInt(i64, item, 10) catch return ExecuteError.InvalidInput);
+            const slice = try values.toOwnedSlice(allocator);
+            try validateElementCount(shape, slice.len);
+            break :value if (shape == .scalar) .{ .i64_scalar = slice[0] } else .{ .i64_array = slice };
+        },
+        .u64 => value: {
+            var values = try std.ArrayList(u64).initCapacity(allocator, 0);
+            while (items.next()) |item| try values.append(allocator, std.fmt.parseUnsigned(u64, item, 10) catch return ExecuteError.InvalidInput);
+            const slice = try values.toOwnedSlice(allocator);
+            try validateElementCount(shape, slice.len);
+            break :value if (shape == .scalar) .{ .u64_scalar = slice[0] } else .{ .u64_array = slice };
+        },
+        .f64 => value: {
+            var values = try std.ArrayList(f64).initCapacity(allocator, 0);
+            while (items.next()) |item| try values.append(allocator, std.fmt.parseFloat(f64, item) catch return ExecuteError.InvalidInput);
+            const slice = try values.toOwnedSlice(allocator);
+            try validateElementCount(shape, slice.len);
+            break :value if (shape == .scalar) .{ .f64_scalar = slice[0] } else .{ .f64_array = slice };
+        },
         else => return ExecuteError.UnsupportedType,
     };
     return .{ .name = name, .value = value };
@@ -653,6 +1260,9 @@ pub fn writeResult(result: Result, writer: *std.Io.Writer) std.Io.Writer.Error!v
         .f32_scalar => |value| try writer.print("{d}\n", .{value}),
         .i32_scalar => |value| try writer.print("{d}\n", .{value}),
         .u32_scalar => |value| try writer.print("{d}\n", .{value}),
+        .i64_scalar => |value| try writer.print("{d}\n", .{value}),
+        .u64_scalar => |value| try writer.print("{d}\n", .{value}),
+        .f64_scalar => |value| try writer.print("{d}\n", .{value}),
         .f32_array => |values| {
             try writer.writeAll("[");
             for (values, 0..) |value, index| {
@@ -663,6 +1273,9 @@ pub fn writeResult(result: Result, writer: *std.Io.Writer) std.Io.Writer.Error!v
         },
         .i32_array => |values| try writeArray(i32, values, writer),
         .u32_array => |values| try writeArray(u32, values, writer),
+        .i64_array => |values| try writeArray(i64, values, writer),
+        .u64_array => |values| try writeArray(u64, values, writer),
+        .f64_array => |values| try writeArray(f64, values, writer),
     }
 }
 
@@ -708,6 +1321,12 @@ fn ensureValueMatchesType(value: Value, type_expr: @import("../ast/ast.zig").Typ
         .i32_scalar => expected == .i32 and type_expr == .scalar,
         .u32_array => expected == .u32 and type_expr != .scalar,
         .u32_scalar => expected == .u32 and type_expr == .scalar,
+        .i64_array => expected == .i64 and type_expr != .scalar,
+        .i64_scalar => expected == .i64 and type_expr == .scalar,
+        .u64_array => expected == .u64 and type_expr != .scalar,
+        .u64_scalar => expected == .u64 and type_expr == .scalar,
+        .f64_array => expected == .f64 and type_expr != .scalar,
+        .f64_scalar => expected == .f64 and type_expr == .scalar,
     };
     if (!matches) return ExecuteError.UnsupportedType;
 }
@@ -744,6 +1363,84 @@ test "CPU backend executes vector addition end to end" {
     var interpreter = Interpreter.init(allocator);
     const result = try interpreter.execute(graph, &inputs);
     try testing.expectEqualSlices(f32, &.{ 5, 7, 9 }, result.value.f32_array);
+}
+
+test "CPU oracle executes a programmable structured SAXPY kernel" {
+    const Lexer = @import("../lexer/lexer.zig").Lexer;
+    const Parser = @import("../parser/parser.zig").Parser;
+    const Semantic = @import("../semantic/analyzer.zig");
+    const Diagnostics = @import("../diagnostics.zig");
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const source =
+        "task saxpy(x: array<f32>[n], y: array<f32>[n], a: f32) -> output: array<f32>[n] @auto { " ++
+        "parallel for i in 0..n { " ++
+        "let scaled: f32 = a * x[i]; " ++
+        "if scaled > 0.0 { output[i] = scaled + y[i]; } else { output[i] = y[i]; } " ++
+        "} } " ++
+        "task save(value: array<f32>[n]) {} pipeline p { saxpy -> save }";
+    const lexer = try Lexer.init(allocator, source);
+    const parser = try Parser.init(allocator, lexer);
+    const program = try parser.parse();
+    var reporter = try Diagnostics.Reporter.init(allocator);
+    var analyzer = Semantic.Analyzer.init(allocator, &reporter);
+    try testing.expect(try analyzer.analyze(program));
+
+    var builder = GraphIR.Builder.init(allocator);
+    const graph = try builder.lowerProgram(program);
+    const inputs = [_]Input{
+        try parseInputForGraph(allocator, graph, "x=1,-2,3"),
+        try parseInputForGraph(allocator, graph, "y=10,20,30"),
+        try parseInputForGraph(allocator, graph, "a=2"),
+    };
+    var interpreter = Interpreter.init(allocator);
+    const result = try interpreter.execute(graph, &inputs);
+    try testing.expectEqualSlices(f32, &.{ 12, 20, 36 }, result.value.f32_array);
+}
+
+test "CPU oracle bounds-checks structured kernel accesses" {
+    const Lexer = @import("../lexer/lexer.zig").Lexer;
+    const Parser = @import("../parser/parser.zig").Parser;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const lexer = try Lexer.init(allocator, "task bad(x: array<i32>[n]) -> output: array<i32>[n] { output[n] = x[0]; } pipeline p { bad }");
+    const parser = try Parser.init(allocator, lexer);
+    const program = try parser.parse();
+    var builder = GraphIR.Builder.init(allocator);
+    const graph = try builder.lowerProgram(program);
+    var interpreter = Interpreter.init(allocator);
+    try testing.expectError(
+        ExecuteError.IndexOutOfBounds,
+        interpreter.execute(graph, &.{try parseInputForGraph(allocator, graph, "x=1,2,3")}),
+    );
+}
+
+test "CPU oracle executes pure helper function calls inside a kernel" {
+    const Lexer = @import("../lexer/lexer.zig").Lexer;
+    const Parser = @import("../parser/parser.zig").Parser;
+    const Semantic = @import("../semantic/analyzer.zig");
+    const Diagnostics = @import("../diagnostics.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const source =
+        "fn positive(value: f32) -> f32 { if value > 0.0 { return value; } else { return 0.0; } } " ++
+        "task apply(x: array<f32>[n]) -> out: array<f32>[n] { parallel for i in 0..n { out[i] = positive(x[i]); } } " ++
+        "task save(value: array<f32>[n]) {} pipeline p { apply -> save }";
+    const lexer = try Lexer.init(allocator, source);
+    const parser = try Parser.init(allocator, lexer);
+    const program = try parser.parse();
+    var reporter = try Diagnostics.Reporter.init(allocator);
+    var analyzer = Semantic.Analyzer.init(allocator, &reporter);
+    try testing.expect(try analyzer.analyze(program));
+    var builder = GraphIR.Builder.init(allocator);
+    const graph = try builder.lowerProgram(program);
+    var interpreter = Interpreter.init(allocator);
+    const result = try interpreter.execute(graph, &.{try parseInputForGraph(allocator, graph, "x=-2,3,-4")});
+    try testing.expectEqualSlices(f32, &.{ 0, 3, 0 }, result.value.f32_array);
 }
 
 test "CPU backend executes clamped three by three box blur" {
@@ -824,4 +1521,41 @@ test "CPU backend executes symbolic square matrix multiplication" {
     var interpreter = Interpreter.init(allocator);
     const result = try interpreter.execute(graph, &inputs);
     try testing.expectEqualSlices(f32, &.{ 19, 22, 43, 50 }, result.value.f32_array);
+}
+
+test "CPU structured backend executes i64 and f64 arrays" {
+    const Lexer = @import("../lexer/lexer.zig").Lexer;
+    const Parser = @import("../parser/parser.zig").Parser;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const integer_source =
+        "task scale(x: array<i64>[n], factor: i64) -> out: array<i64>[n] { parallel for i in 0..n { out[i] = x[i] * factor; } } " ++
+        "task save(value: array<i64>[n]) {} pipeline p { scale -> save }";
+    var lexer = try Lexer.init(allocator, integer_source);
+    var parser = try Parser.init(allocator, lexer);
+    var program = try parser.parse();
+    var builder = GraphIR.Builder.init(allocator);
+    var graph = try builder.lowerProgram(program);
+    const integer_inputs = [_]Input{
+        try parseInputForGraph(allocator, graph, "x=3000000000,-4,7"),
+        try parseInputForGraph(allocator, graph, "factor=2"),
+    };
+    var interpreter = Interpreter.init(allocator);
+    var result = try interpreter.execute(graph, &integer_inputs);
+    try testing.expectEqualSlices(i64, &.{ 6_000_000_000, -8, 14 }, result.value.i64_array);
+
+    const float_source =
+        "fn square(x: f64) -> f64 { return x * x; } " ++
+        "task measure(x: array<f64>[n]) -> out: array<f64>[n] { parallel for i in 0..n { out[i] = square(x[i]) + 0.5; } } " ++
+        "task save(value: array<f64>[n]) {} pipeline p { measure -> save }";
+    lexer = try Lexer.init(allocator, float_source);
+    parser = try Parser.init(allocator, lexer);
+    program = try parser.parse();
+    builder = GraphIR.Builder.init(allocator);
+    graph = try builder.lowerProgram(program);
+    interpreter = Interpreter.init(allocator);
+    result = try interpreter.execute(graph, &.{try parseInputForGraph(allocator, graph, "x=1.5,-2,4")});
+    try testing.expectEqualSlices(f64, &.{ 2.75, 4.5, 16.5 }, result.value.f64_array);
 }

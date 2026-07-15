@@ -8,6 +8,8 @@ const types = @import("types.zig");
 pub const Analyzer = struct {
     allocator: std.mem.Allocator,
     reporter: *diagnostics.Reporter,
+    functions: ?*const std.StringHashMap(*const Ast.FunctionDeclaration) = null,
+    expected_return: ?Ast.ScalarType = null,
 
     pub fn init(allocator: std.mem.Allocator, reporter: *diagnostics.Reporter) Analyzer {
         return .{ .allocator = allocator, .reporter = reporter };
@@ -18,6 +20,8 @@ pub const Analyzer = struct {
         defer tasks.deinit();
         var pipelines = std.StringHashMap(void).init(self.allocator);
         defer pipelines.deinit();
+        var functions = std.StringHashMap(*const Ast.FunctionDeclaration).init(self.allocator);
+        defer functions.deinit();
 
         for (program.declarations) |*declaration| switch (declaration.*) {
             .task => |*task| {
@@ -26,7 +30,12 @@ pub const Analyzer = struct {
                 } else {
                     try tasks.put(task.name, task);
                 }
-                try self.analyzeTask(task.*);
+            },
+            .function => |*function| {
+                if (functions.contains(function.name) or tasks.contains(function.name))
+                    try self.report("duplicate function declaration", function.span)
+                else
+                    try functions.put(function.name, function);
             },
             .pipeline => |pipeline| {
                 if (pipelines.contains(pipeline.name)) {
@@ -36,13 +45,48 @@ pub const Analyzer = struct {
                 }
             },
         };
+        self.functions = &functions;
+
+        for (program.declarations) |declaration| switch (declaration) {
+            .task => |task| try self.analyzeTask(task),
+            .function => |function| try self.analyzeFunction(function),
+            .pipeline => {},
+        };
 
         for (program.declarations) |declaration| switch (declaration) {
             .task => {},
+            .function => {},
             .pipeline => |pipeline| try self.analyzePipeline(pipeline, &tasks),
         };
 
         return !self.reporter.hasErrors();
+    }
+
+    fn analyzeFunction(self: *Analyzer, function: Ast.FunctionDeclaration) !void {
+        var symbols = std.StringHashMap(StructuredSymbol).init(self.allocator);
+        defer symbols.deinit();
+        for (function.params) |parameter| {
+            const scalar = switch (parameter.type_expr) {
+                .scalar => |scalar| scalar,
+                else => {
+                    try self.report("helper function parameters must be scalar", parameter.span);
+                    continue;
+                },
+            };
+            if (symbols.contains(parameter.name))
+                try self.report("duplicate function parameter", parameter.span)
+            else
+                try symbols.put(parameter.name, .{ .scalar = scalar });
+        }
+        const return_scalar = scalarType(function.return_type);
+        if (return_scalar == null)
+            try self.report("helper function return type must be scalar", function.span);
+        const previous_return = self.expected_return;
+        self.expected_return = return_scalar;
+        defer self.expected_return = previous_return;
+        try self.analyzeBlock(function.body, &symbols, null);
+        if (!blockDefinitelyReturns(function.body))
+            try self.report("helper function must return a value on every path", function.span);
     }
 
     fn analyzeTask(self: *Analyzer, task: Ast.TaskDeclaration) !void {
@@ -60,6 +104,17 @@ pub const Analyzer = struct {
         if (task.output) |output| {
             if (symbols.contains(output.name)) {
                 try self.report("task output conflicts with a parameter", output.span);
+            }
+        }
+
+        if (task.body) |body| {
+            try self.analyzeStructuredBody(task, body);
+            if (task.output) |output| if (!blockDefinitelyWrites(body, output.name))
+                try self.report("task output is not definitely assigned on every execution path", output.span);
+            switch (task.placement) {
+                .explicit => |device| if (device == .gpu and !gpuLegalBody(body))
+                    try self.report("@gpu task requires one top-level `parallel for` beginning at zero and a GPU-safe body", task.span),
+                .automatic => {},
             }
         }
 
@@ -81,6 +136,246 @@ pub const Analyzer = struct {
                 .stencil => |stencil| try self.analyzeStencil(task, stencil, &symbols),
             }
         }
+    }
+
+    const StructuredSymbol = struct {
+        parameter: ?Ast.Parameter = null,
+        scalar: ?Ast.ScalarType = null,
+        mutable: bool = false,
+        writable_output: bool = false,
+        loop_index: bool = false,
+    };
+
+    fn analyzeStructuredBody(self: *Analyzer, task: Ast.TaskDeclaration, body: Ast.Block) !void {
+        var symbols = std.StringHashMap(StructuredSymbol).init(self.allocator);
+        defer symbols.deinit();
+        for (task.params) |parameter| {
+            try symbols.put(parameter.name, .{ .parameter = parameter });
+            try self.addShapeSymbols(parameter.shape, &symbols);
+        }
+        if (task.output) |output| {
+            try symbols.put(output.name, .{ .parameter = output, .mutable = true, .writable_output = true });
+            try self.addShapeSymbols(output.shape, &symbols);
+        }
+        try self.analyzeBlock(body, &symbols, null);
+    }
+
+    fn addShapeSymbols(self: *Analyzer, shape: Ast.Shape, symbols: *std.StringHashMap(StructuredSymbol)) !void {
+        switch (shape) {
+            .array => |dimension| try self.addDimensionSymbol(dimension, symbols),
+            .matrix => |matrix| {
+                try self.addDimensionSymbol(matrix.rows, symbols);
+                try self.addDimensionSymbol(matrix.columns, symbols);
+            },
+            else => {},
+        }
+    }
+
+    fn addDimensionSymbol(_: *Analyzer, dimension: Ast.Dimension, symbols: *std.StringHashMap(StructuredSymbol)) !void {
+        switch (dimension) {
+            .symbolic => |name| if (!symbols.contains(name)) try symbols.put(name, .{ .scalar = .u64 }),
+            else => {},
+        }
+    }
+
+    fn analyzeBlock(
+        self: *Analyzer,
+        block: Ast.Block,
+        symbols: *std.StringHashMap(StructuredSymbol),
+        parallel_index: ?[]const u8,
+    ) !void {
+        var introduced = try std.ArrayList([]const u8).initCapacity(self.allocator, 0);
+        defer introduced.deinit(self.allocator);
+        defer {
+            for (introduced.items) |name| _ = symbols.remove(name);
+        }
+        for (block.statements) |statement| switch (statement.*) {
+            .variable => |variable| {
+                if (symbols.contains(variable.name.name)) {
+                    try self.report("local declaration shadows an existing value", variable.name.span);
+                    continue;
+                }
+                const inferred = try self.inferExpression(variable.initializer, symbols);
+                const declared = if (variable.declared_type) |declared_type| switch (declared_type) {
+                    .scalar => |scalar| scalar,
+                    else => {
+                        try self.report("local variables currently require scalar types", variable.span);
+                        continue;
+                    },
+                } else inferred;
+                if (inferred != null and declared != null and !scalarAssignable(declared.?, inferred.?))
+                    try self.report("initializer type is incompatible with local declaration", variable.span);
+                try symbols.put(variable.name.name, .{ .scalar = declared, .mutable = variable.mutable });
+                try introduced.append(self.allocator, variable.name.name);
+            },
+            .assignment => |assignment| try self.analyzeAssignment(assignment, symbols, parallel_index),
+            .conditional => |conditional| {
+                const condition_type = try self.inferExpression(conditional.condition, symbols);
+                if (condition_type != .bool) try self.report("if condition must have type bool", conditional.span);
+                try self.analyzeBlock(conditional.then_block, symbols, parallel_index);
+                if (conditional.else_block) |alternative| try self.analyzeBlock(alternative, symbols, parallel_index);
+            },
+            .loop => |loop| {
+                const start_type = try self.inferExpression(loop.start, symbols);
+                const end_type = try self.inferExpression(loop.end, symbols);
+                if (!isInteger(start_type) or !isInteger(end_type))
+                    try self.report("loop bounds must be integer expressions", loop.span);
+                if (symbols.contains(loop.index.name)) {
+                    try self.report("loop index shadows an existing value", loop.index.span);
+                    continue;
+                }
+                try symbols.put(loop.index.name, .{ .scalar = .u64, .loop_index = true });
+                try self.analyzeBlock(loop.body, symbols, if (loop.parallel) loop.index.name else parallel_index);
+                _ = symbols.remove(loop.index.name);
+            },
+            .return_value => |value| {
+                if (value) |expression| {
+                    const actual = try self.inferExpression(expression, symbols);
+                    if (self.expected_return) |expected| if (actual != null and !scalarAssignable(expected, actual.?))
+                        try self.report("returned expression is incompatible with the function return type", expressionSpan(expression));
+                } else if (self.expected_return != null) {
+                    try self.report("helper function must return a value", block.span);
+                }
+            },
+            .expression => |expression| {
+                _ = try self.inferExpression(expression, symbols);
+            },
+        };
+    }
+
+    fn analyzeAssignment(
+        self: *Analyzer,
+        assignment: Ast.Assignment,
+        symbols: *const std.StringHashMap(StructuredSymbol),
+        parallel_index: ?[]const u8,
+    ) !void {
+        const value_type = try self.inferExpression(assignment.value, symbols);
+        switch (assignment.target.*) {
+            .name => |name| {
+                const symbol = symbols.get(name.name) orelse {
+                    try self.report("assignment targets an undefined value", name.span);
+                    return;
+                };
+                if (!symbol.mutable or symbol.parameter != null)
+                    try self.report("assignment target is immutable", name.span);
+                if (symbol.scalar != null and value_type != null and !scalarAssignable(symbol.scalar.?, value_type.?))
+                    try self.report("assigned expression has an incompatible type", assignment.span);
+            },
+            .index => |index| {
+                const base_name = switch (index.base.*) {
+                    .name => |name| name,
+                    else => {
+                        try self.report("indexed assignment requires a named output buffer", index.span);
+                        return;
+                    },
+                };
+                const symbol = symbols.get(base_name.name) orelse {
+                    try self.report("assignment targets an undefined buffer", base_name.span);
+                    return;
+                };
+                if (!symbol.writable_output) try self.report("kernel inputs are read-only; only the declared output may be written", base_name.span);
+                const target_type = try self.inferIndex(index, symbols);
+                if (target_type != null and value_type != null and !scalarAssignable(target_type.?, value_type.?))
+                    try self.report("assigned expression does not match the output element type", assignment.span);
+                if (parallel_index) |required| {
+                    if (index.indices.len == 0 or !expressionIsName(index.indices[0], required))
+                        try self.report("parallel writes must be uniquely indexed by the parallel loop variable", index.span);
+                }
+            },
+            else => try self.report("invalid assignment target", assignment.span),
+        }
+    }
+
+    fn inferExpression(self: *Analyzer, expression: *const Ast.Expression, symbols: *const std.StringHashMap(StructuredSymbol)) anyerror!?Ast.ScalarType {
+        return switch (expression.*) {
+            .integer => .i64,
+            .floating => .f32,
+            .boolean => .bool,
+            .name => |name| infer: {
+                const symbol = symbols.get(name.name) orelse {
+                    try self.report("expression reads an undefined value", name.span);
+                    break :infer null;
+                };
+                if (symbol.scalar) |scalar| break :infer scalar;
+                if (symbol.parameter) |parameter| switch (parameter.type_expr) {
+                    .scalar => |scalar| break :infer scalar,
+                    else => {
+                        try self.report("container value must be indexed", name.span);
+                        break :infer null;
+                    },
+                };
+                break :infer null;
+            },
+            .index => |index| self.inferIndex(index, symbols),
+            .unary => |unary| unary_type: {
+                const operand = try self.inferExpression(unary.operand, symbols);
+                if (unary.operator == .logical_not) {
+                    if (operand != .bool) try self.report("logical negation requires bool", unary.span);
+                    break :unary_type .bool;
+                }
+                if (operand != null and !types.isNumericScalar(operand.?)) try self.report("numeric negation requires a number", unary.span);
+                break :unary_type operand;
+            },
+            .binary => |binary| binary_type: {
+                const left = try self.inferExpression(binary.left, symbols);
+                const right = try self.inferExpression(binary.right, symbols);
+                const comparison = switch (binary.operator) {
+                    .equal, .not_equal, .less, .less_equal, .greater, .greater_equal => true,
+                    else => false,
+                };
+                if (left != null and right != null and (!types.isNumericScalar(left.?) or !types.isNumericScalar(right.?)))
+                    try self.report("binary arithmetic and comparisons require numeric operands", binary.span);
+                if (comparison) break :binary_type .bool;
+                break :binary_type numericResult(left, right);
+            },
+            .call => |call| call_type: {
+                const functions = self.functions orelse {
+                    try self.report("function environment is unavailable", call.span);
+                    break :call_type null;
+                };
+                const function = functions.get(call.callee.name) orelse {
+                    try self.report("call references an undefined function", call.callee.span);
+                    break :call_type null;
+                };
+                if (call.arguments.len != function.params.len)
+                    try self.report("function call has the wrong number of arguments", call.span);
+                for (call.arguments, 0..) |argument, index| {
+                    const actual = try self.inferExpression(argument, symbols);
+                    if (index >= function.params.len) continue;
+                    const expected = scalarType(function.params[index].type_expr);
+                    if (actual != null and expected != null and !scalarAssignable(expected.?, actual.?))
+                        try self.report("function argument type is incompatible with its parameter", expressionSpan(argument));
+                }
+                break :call_type scalarType(function.return_type);
+            },
+        };
+    }
+
+    fn inferIndex(self: *Analyzer, index: Ast.IndexExpression, symbols: *const std.StringHashMap(StructuredSymbol)) anyerror!?Ast.ScalarType {
+        const name = switch (index.base.*) {
+            .name => |name| name,
+            else => {
+                try self.report("index base must be a named buffer", index.span);
+                return null;
+            },
+        };
+        const symbol = symbols.get(name.name) orelse {
+            try self.report("indexing an undefined buffer", name.span);
+            return null;
+        };
+        const parameter = symbol.parameter orelse {
+            try self.report("only arrays and matrices may be indexed", index.span);
+            return null;
+        };
+        const expected_rank: usize = switch (parameter.type_expr) {
+            .array => 1,
+            .matrix => 2,
+            .scalar => 0,
+        };
+        if (index.indices.len != expected_rank) try self.report("buffer index rank does not match its container type", index.span);
+        for (index.indices) |subscript| if (!isInteger(try self.inferExpression(subscript, symbols)))
+            try self.report("buffer indices must be integers", index.span);
+        return types.containerScalar(parameter.type_expr);
     }
 
     fn analyzeStencil(
@@ -293,6 +588,140 @@ pub const Analyzer = struct {
     }
 };
 
+fn isInteger(value: ?Ast.ScalarType) bool {
+    return if (value) |scalar| switch (scalar) {
+        .i8, .i16, .i32, .i64, .u8, .u16, .u32, .u64 => true,
+        else => false,
+    } else false;
+}
+
+fn scalarAssignable(target: Ast.ScalarType, source: Ast.ScalarType) bool {
+    if (target == source) return true;
+    return types.isNumericScalar(target) and types.isNumericScalar(source);
+}
+
+fn numericResult(left: ?Ast.ScalarType, right: ?Ast.ScalarType) ?Ast.ScalarType {
+    const lhs = left orelse return right;
+    const rhs = right orelse return left;
+    if (lhs == .f64 or rhs == .f64) return .f64;
+    if (lhs == .f32 or rhs == .f32 or lhs == .f16 or rhs == .f16) return .f32;
+    if (lhs == .i64 or rhs == .i64) return .i64;
+    if (lhs == .u64 or rhs == .u64) return .u64;
+    if (lhs == .i32 or rhs == .i32) return .i32;
+    return rhs;
+}
+
+fn expressionIsName(expression: *const Ast.Expression, expected: []const u8) bool {
+    return switch (expression.*) {
+        .name => |name| std.mem.eql(u8, name.name, expected),
+        else => false,
+    };
+}
+
+fn scalarType(type_expression: Ast.TypeExpression) ?Ast.ScalarType {
+    return switch (type_expression) {
+        .scalar => |scalar| scalar,
+        else => null,
+    };
+}
+
+fn expressionSpan(expression: *const Ast.Expression) Ast.Span {
+    return switch (expression.*) {
+        .integer => |value| value.span,
+        .floating => |value| value.span,
+        .boolean => |value| value.span,
+        .name => |value| value.span,
+        .index => |value| value.span,
+        .unary => |value| value.span,
+        .binary => |value| value.span,
+        .call => |value| value.span,
+    };
+}
+
+fn blockDefinitelyReturns(block: Ast.Block) bool {
+    for (block.statements) |statement| switch (statement.*) {
+        .return_value => |value| if (value != null) return true,
+        .conditional => |conditional| if (conditional.else_block) |alternative| {
+            if (blockDefinitelyReturns(conditional.then_block) and blockDefinitelyReturns(alternative)) return true;
+        },
+        else => {},
+    };
+    return false;
+}
+
+fn blockDefinitelyWrites(block: Ast.Block, output: []const u8) bool {
+    for (block.statements) |statement| switch (statement.*) {
+        .assignment => |assignment| if (assignmentTargets(assignment.target.*, output)) return true,
+        .return_value => |value| if (value != null) return true,
+        .conditional => |conditional| if (conditional.else_block) |alternative| {
+            if (blockDefinitelyWrites(conditional.then_block, output) and blockDefinitelyWrites(alternative, output)) return true;
+        },
+        .loop => |loop| if (loop.parallel and blockDefinitelyWrites(loop.body, output)) return true,
+        else => {},
+    };
+    return false;
+}
+
+fn assignmentTargets(expression: Ast.Expression, output: []const u8) bool {
+    return switch (expression) {
+        .name => |name| std.mem.eql(u8, name.name, output),
+        .index => |index| switch (index.base.*) {
+            .name => |name| std.mem.eql(u8, name.name, output),
+            else => false,
+        },
+        else => false,
+    };
+}
+
+fn gpuLegalBody(body: Ast.Block) bool {
+    if (body.statements.len != 1) return false;
+    const loop = switch (body.statements[0].*) {
+        .loop => |loop| loop,
+        else => return false,
+    };
+    if (!loop.parallel or !zeroLiteral(loop.start.*)) return false;
+    return gpuLegalBlock(loop.body);
+}
+
+fn gpuLegalBlock(block: Ast.Block) bool {
+    for (block.statements) |statement| switch (statement.*) {
+        .variable => |variable| if (!gpuLegalExpression(variable.initializer.*)) return false,
+        .assignment => |assignment| if (!gpuLegalExpression(assignment.target.*) or !gpuLegalExpression(assignment.value.*)) return false,
+        .conditional => |conditional| {
+            if (!gpuLegalExpression(conditional.condition.*) or !gpuLegalBlock(conditional.then_block)) return false;
+            if (conditional.else_block) |alternative| if (!gpuLegalBlock(alternative)) return false;
+        },
+        .loop => |loop| if (loop.parallel or !gpuLegalBlock(loop.body)) return false,
+        .return_value => return false,
+        .expression => |expression| if (!gpuLegalExpression(expression.*)) return false,
+    };
+    return true;
+}
+
+fn gpuLegalExpression(expression: Ast.Expression) bool {
+    return switch (expression) {
+        .integer, .floating, .boolean, .name => true,
+        .index => |index| legal: {
+            if (!gpuLegalExpression(index.base.*)) break :legal false;
+            for (index.indices) |item| if (!gpuLegalExpression(item.*)) break :legal false;
+            break :legal true;
+        },
+        .unary => |unary| gpuLegalExpression(unary.operand.*),
+        .binary => |binary| gpuLegalExpression(binary.left.*) and gpuLegalExpression(binary.right.*),
+        .call => |call| legal: {
+            for (call.arguments) |argument| if (!gpuLegalExpression(argument.*)) break :legal false;
+            break :legal true;
+        },
+    };
+}
+
+fn zeroLiteral(expression: Ast.Expression) bool {
+    return switch (expression) {
+        .integer => |literal| std.mem.eql(u8, literal.value, "0"),
+        else => false,
+    };
+}
+
 fn explicitMatrixShape(
     parameter: Ast.Parameter,
     span: diagnostics.Span,
@@ -338,6 +767,49 @@ test "semantic analysis accepts compatible map and reduction tasks" {
         &reporter,
     );
     try testing.expect(valid);
+}
+
+test "semantic analysis accepts a race-free structured parallel kernel" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var reporter = try diagnostics.Reporter.init(allocator);
+    const valid = try analyzeSource(
+        allocator,
+        "task saxpy(x: array<f32>[n], y: array<f32>[n], a: f32) -> output: array<f32>[n] @auto { " ++
+            "parallel for i in 0..n { let scaled: f32 = a * x[i]; if scaled > 0.0 { output[i] = scaled + y[i]; } else { output[i] = y[i]; } } }",
+        &reporter,
+    );
+    try testing.expect(valid);
+}
+
+test "semantic analysis rejects writes to inputs and non-unique parallel writes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var reporter = try diagnostics.Reporter.init(allocator);
+    const valid = try analyzeSource(
+        allocator,
+        "task unsafe(x: array<f32>[n]) -> output: array<f32>[n] @auto { " ++
+            "parallel for i in 0..n { x[i] = 1.0; output[0] = x[i]; } }",
+        &reporter,
+    );
+    try testing.expect(!valid);
+    try testing.expect(reporter.hasErrors());
+}
+
+test "semantic analysis enforces let immutability and index rank" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var reporter = try diagnostics.Reporter.init(allocator);
+    const valid = try analyzeSource(
+        allocator,
+        "task unsafe(x: matrix<f32>[m,n]) -> output: matrix<f32>[m,n] @cpu { " ++
+            "let value: f32 = x[0]; value = 2.0; }",
+        &reporter,
+    );
+    try testing.expect(!valid);
 }
 
 test "semantic analysis reports undefined operation inputs" {
@@ -433,4 +905,58 @@ test "semantic analysis validates box blur matrix shapes" {
         &reporter,
     );
     try testing.expect(valid);
+}
+
+test "semantic analysis validates helper calls returns and definite task output" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var valid_reporter = try diagnostics.Reporter.init(arena.allocator());
+    try testing.expect(try analyzeSource(
+        arena.allocator(),
+        "fn positive(x: f32) -> f32 { if x > 0.0 { return x; } else { return 0.0; } } " ++
+            "task apply(x: array<f32>[n]) -> out: array<f32>[n] @gpu { parallel for i in 0..n { out[i] = positive(x[i]); } }",
+        &valid_reporter,
+    ));
+
+    var invalid_reporter = try diagnostics.Reporter.init(arena.allocator());
+    try testing.expect(!(try analyzeSource(
+        arena.allocator(),
+        "fn wrong(x: f32) -> bool { return x; } " ++
+            "task incomplete(x: array<f32>[n]) -> out: array<f32>[n] @gpu { if true { out[0] = x[0]; } }",
+        &invalid_reporter,
+    )));
+    try testing.expect(invalid_reporter.diagnostics.items.len >= 3);
+}
+
+test "structured conformance diagnostics identify independent language failures" {
+    const cases = [_]struct { source: []const u8, expected: []const u8 }{
+        .{
+            .source = "task incomplete(input: array<f32>[n]) -> output: array<f32>[n] { parallel for i in 0..n { if input[i] > 0.0 { output[i] = input[i]; } } }",
+            .expected = "task output is not definitely assigned on every execution path",
+        },
+        .{
+            .source = "task transform(input: array<f32>[n]) -> output: array<f32>[n] { parallel for i in 0..n { output[i] = missing_helper(input[i]); } }",
+            .expected = "call references an undefined function",
+        },
+        .{
+            .source = "fn choose(value: f32) -> f32 { if value > 0.0 { return value; } }",
+            .expected = "helper function must return a value on every path",
+        },
+        .{
+            .source = "task serial_gpu(input: array<f32>[n]) -> output: array<f32>[n] @gpu { for i in 0..n { output[i] = input[i]; } }",
+            .expected = "@gpu task requires one top-level `parallel for` beginning at zero and a GPU-safe body",
+        },
+    };
+
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var reporter = try diagnostics.Reporter.init(arena.allocator());
+        try testing.expect(!(try analyzeSource(arena.allocator(), case.source, &reporter)));
+        var found = false;
+        for (reporter.diagnostics.items) |diagnostic| {
+            if (std.mem.eql(u8, diagnostic.message, case.expected)) found = true;
+        }
+        try testing.expect(found);
+    }
 }

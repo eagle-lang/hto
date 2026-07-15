@@ -724,7 +724,10 @@ fn valueElementCount(value: Cpu.Value) usize {
         .f32_array => |values| values.len,
         .i32_array => |values| values.len,
         .u32_array => |values| values.len,
-        .f32_scalar, .i32_scalar, .u32_scalar => 1,
+        .i64_array => |values| values.len,
+        .u64_array => |values| values.len,
+        .f64_array => |values| values.len,
+        .f32_scalar, .i32_scalar, .u32_scalar, .i64_scalar, .u64_scalar, .f64_scalar => 1,
     };
 }
 
@@ -742,8 +745,14 @@ fn cloneValue(allocator: std.mem.Allocator, value: Cpu.Value) !Cpu.Value {
         .f32_array => |items| .{ .f32_array = try allocator.dupe(f32, items) },
         .i32_array => |items| .{ .i32_array = try allocator.dupe(i32, items) },
         .u32_array => |items| .{ .u32_array = try allocator.dupe(u32, items) },
+        .i64_array => |items| .{ .i64_array = try allocator.dupe(i64, items) },
+        .u64_array => |items| .{ .u64_array = try allocator.dupe(u64, items) },
+        .f64_array => |items| .{ .f64_array = try allocator.dupe(f64, items) },
         .f32_scalar => |item| .{ .f32_scalar = item },
         .i32_scalar => |item| .{ .i32_scalar = item },
         .u32_scalar => |item| .{ .u32_scalar = item },
+        .i64_scalar => |item| .{ .i64_scalar = item },
+        .u64_scalar => |item| .{ .u64_scalar = item },
+        .f64_scalar => |item| .{ .f64_scalar = item },
     };
 }

@@ -5,7 +5,7 @@ pub const TaskId = u32;
 pub const BufferId = u32;
 const unbound_buffer = std.math.maxInt(BufferId);
 
-pub const OperationKind = enum { map, reduce, matmul, stencil, fused_map };
+pub const OperationKind = enum { structured, map, reduce, matmul, stencil, fused_map };
 pub const Opcode = enum { identity, square, add, multiply, sum, matmul, box_blur_3x3, fused };
 
 pub const FusedValueSource = union(enum) {
@@ -52,6 +52,9 @@ pub const TaskIR = struct {
     inputs: []BufferId,
     output: ?BufferId,
     operations: []OperationIR,
+    input_names: []const []const u8 = &.{},
+    structured_body: ?Ast.Block = null,
+    gpu_legal: bool = true,
     cost: CostFeatures = .{},
 };
 
@@ -84,6 +87,7 @@ pub const ProgramIR = struct {
     tasks: []TaskIR,
     buffers: []BufferIR,
     pipelines: []PipelineIR,
+    functions: []const Ast.FunctionDeclaration = &.{},
 
     pub fn taskById(self: ProgramIR, id: TaskId) TaskIR {
         return self.tasks[@intCast(id)];
@@ -129,6 +133,7 @@ pub const Builder = struct {
         var pipeline_names = std.StringHashMap(void).init(self.allocator);
         defer pipeline_names.deinit();
         var task_declarations = try std.ArrayList(*const Ast.TaskDeclaration).initCapacity(self.allocator, 0);
+        var functions = try std.ArrayList(Ast.FunctionDeclaration).initCapacity(self.allocator, 0);
 
         for (program.declarations) |*declaration| switch (declaration.*) {
             .task => |*task| {
@@ -151,14 +156,19 @@ pub const Builder = struct {
                     .inputs = inputs,
                     .output = output,
                     .operations = &.{},
+                    .input_names = try parameterNames(self.allocator, task.params),
+                    .structured_body = task.body,
+                    .gpu_legal = structuredTaskGpuLegal(task.*),
                 });
                 try task_declarations.append(self.allocator, task);
             },
+            .function => |function| try functions.append(self.allocator, function),
             .pipeline => {},
         };
 
         for (program.declarations) |declaration| switch (declaration) {
             .task => {},
+            .function => {},
             .pipeline => |pipeline| {
                 if (pipeline_names.contains(pipeline.name)) return LowerError.DuplicatePipeline;
                 try pipeline_names.put(pipeline.name, {});
@@ -186,6 +196,7 @@ pub const Builder = struct {
             .tasks = try tasks.toOwnedSlice(self.allocator),
             .buffers = try buffers.toOwnedSlice(self.allocator),
             .pipelines = try pipelines.toOwnedSlice(self.allocator),
+            .functions = try functions.toOwnedSlice(self.allocator),
         };
     }
 
@@ -319,6 +330,77 @@ pub const Builder = struct {
         }
     }
 };
+
+fn parameterNames(allocator: std.mem.Allocator, parameters: []const Ast.Parameter) ![]const []const u8 {
+    const names = try allocator.alloc([]const u8, parameters.len);
+    for (parameters, names) |parameter, *name| name.* = parameter.name;
+    return names;
+}
+
+fn structuredGpuLegal(body: Ast.Block) bool {
+    if (body.statements.len != 1) return false;
+    const loop = switch (body.statements[0].*) {
+        .loop => |loop| loop,
+        else => return false,
+    };
+    if (!loop.parallel or !zeroExpression(loop.start.*)) return false;
+    return gpuSafeBlock(loop.body);
+}
+
+/// Metal execution deliberately uses a narrow, stable four-byte ABI. Wider
+/// CPU/LLVM scalars remain valid HTO, but are removed from GPU consideration so
+/// automatic schedulers cannot choose a backend that would misrepresent them.
+fn structuredTaskGpuLegal(task: Ast.TaskDeclaration) bool {
+    for (task.params) |parameter| if (!portableMetalType(parameter.type_expr)) return false;
+    if (task.output) |output| if (!portableMetalType(output.type_expr)) return false;
+    return if (task.body) |body| structuredGpuLegal(body) else true;
+}
+
+fn portableMetalType(type_expr: Ast.TypeExpression) bool {
+    return switch (type_expr) {
+        .scalar => |scalar| scalar == .i32 or scalar == .u32 or scalar == .f32,
+        .array, .matrix => |child| portableMetalType(child.*),
+    };
+}
+
+fn gpuSafeBlock(block: Ast.Block) bool {
+    for (block.statements) |statement| switch (statement.*) {
+        .variable => |variable| if (!gpuSafeExpression(variable.initializer.*)) return false,
+        .assignment => |assignment| if (!gpuSafeExpression(assignment.target.*) or !gpuSafeExpression(assignment.value.*)) return false,
+        .conditional => |conditional| {
+            if (!gpuSafeExpression(conditional.condition.*) or !gpuSafeBlock(conditional.then_block)) return false;
+            if (conditional.else_block) |alternative| if (!gpuSafeBlock(alternative)) return false;
+        },
+        .loop => |loop| if (loop.parallel or !gpuSafeExpression(loop.start.*) or !gpuSafeExpression(loop.end.*) or !gpuSafeBlock(loop.body)) return false,
+        .return_value => return false,
+        .expression => |expression| if (!gpuSafeExpression(expression.*)) return false,
+    };
+    return true;
+}
+
+fn gpuSafeExpression(expression: Ast.Expression) bool {
+    return switch (expression) {
+        .integer, .floating, .boolean, .name => true,
+        .index => |index| safe: {
+            if (!gpuSafeExpression(index.base.*)) break :safe false;
+            for (index.indices) |item| if (!gpuSafeExpression(item.*)) break :safe false;
+            break :safe true;
+        },
+        .unary => |unary| gpuSafeExpression(unary.operand.*),
+        .binary => |binary| gpuSafeExpression(binary.left.*) and gpuSafeExpression(binary.right.*),
+        .call => |call| safe: {
+            for (call.arguments) |argument| if (!gpuSafeExpression(argument.*)) break :safe false;
+            break :safe true;
+        },
+    };
+}
+
+fn zeroExpression(expression: Ast.Expression) bool {
+    return switch (expression) {
+        .integer => |literal| std.mem.eql(u8, literal.value, "0"),
+        else => false,
+    };
+}
 
 fn parameterIndex(params: []const Ast.Parameter, name: []const u8) ?usize {
     for (params, 0..) |param, index| {

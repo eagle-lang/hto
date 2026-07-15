@@ -231,7 +231,7 @@ th.num {
 .page {
   flex: 1;
   width: 100%;
-  max-width: 1320px;
+  max-width: 1640px;
   margin: 0 auto;
   padding: 1.5rem 1.25rem 4rem;
 }
@@ -375,6 +375,80 @@ th.num {
 
 /* --------------------------------------------------------------- studio -- */
 
+.studio-intro {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 2rem;
+  margin-bottom: 0.75rem;
+}
+
+.studio-intro .dim { max-width: 58rem; }
+
+.runtime-health {
+  display: flex;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  color: var(--ink-faint);
+  font-size: 0.68rem;
+}
+
+.runtime-health span {
+  border: 1px solid var(--hairline);
+  background: var(--panel);
+  border-radius: 999px;
+  padding: 0.2rem 0.55rem;
+}
+
+.health-dot {
+  display: inline-block;
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: var(--gpu);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--gpu) 13%, transparent);
+  margin-right: 0.35rem;
+}
+
+.workbench {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 310px;
+  gap: 0;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: var(--panel);
+}
+
+.workbench > .panel { border: 0; border-radius: 0; }
+.workbench .run-panel { border-left: 1px solid var(--hairline); }
+.file-tab { color: var(--ink-dim); letter-spacing: 0; text-transform: none; }
+.file-tab b { color: var(--warn); margin-right: 0.45rem; font-size: 0.65rem; }
+.file-tab em { color: var(--accent); font-style: normal; margin-left: 0.3rem; }
+
+.editor-status {
+  display: flex;
+  gap: 1rem;
+  justify-content: flex-end;
+  border-top: 1px solid var(--hairline);
+  color: var(--ink-faint);
+  font-size: 0.65rem;
+  padding: 0.25rem 0.65rem;
+}
+
+.shortcut { text-align: center; color: var(--ink-faint); font-size: 0.68rem; }
+.security-note {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  border-top: 1px solid var(--hairline);
+  padding: 0.75rem 0.9rem;
+  color: var(--ink-faint);
+  font-size: 0.67rem;
+}
+.security-note strong { color: var(--ink-dim); text-transform: uppercase; letter-spacing: 0.08em; }
+
 .studio-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
@@ -421,7 +495,7 @@ th.num {
 
 .editor {
   display: flex;
-  min-height: 320px;
+  min-height: 520px;
 }
 
 .editor .gutter {
@@ -436,20 +510,48 @@ th.num {
 }
 
 .editor textarea {
-  flex: 1;
-  background: none;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
   border: none;
   resize: vertical;
-  color: var(--ink);
+  color: transparent;
+  caret-color: var(--ink);
   font: inherit;
   font-size: 0.8rem;
   line-height: 1.5;
   padding: 0.85rem 1rem;
-  min-height: 320px;
+  min-height: 520px;
   white-space: pre;
   overflow-wrap: normal;
   overflow-x: auto;
 }
+
+.code-layer { position: relative; flex: 1; min-width: 0; min-height: 520px; }
+.editor .highlight {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 0.85rem 1rem;
+  font: inherit;
+  font-size: 0.8rem;
+  line-height: 1.5;
+  white-space: pre;
+  overflow: hidden;
+  pointer-events: none;
+}
+.syntax-keyword { color: #c792ea; }
+.syntax-type { color: #82aaff; }
+.syntax-number { color: #f78c6c; }
+.syntax-string { color: #c3e88d; }
+.syntax-comment { color: #546e7a; font-style: italic; }
+.syntax-annotation { color: var(--warn); }
 
 .editor textarea:focus {
   outline: none;
@@ -594,6 +696,28 @@ th.num {
   transition: width 0.3s ease;
 }
 
+.artifact-tabs {
+  display: flex;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--hairline);
+  background: color-mix(in srgb, var(--panel-2) 45%, transparent);
+}
+.artifact-tabs button {
+  border: 0;
+  border-right: 1px solid var(--hairline);
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--ink-faint);
+  font: inherit;
+  font-size: 0.7rem;
+  padding: 0.5rem 0.75rem;
+  cursor: pointer;
+}
+.artifact-tabs button.active { color: var(--ink); border-bottom-color: var(--accent); background: var(--panel-2); }
+.artifact-tabs button span { margin-left: 0.45rem; }
+.tab-ok { color: var(--gpu); }
+.tab-bad { color: var(--error); }
+
 .artifact {
   display: grid;
   gap: 0.75rem;
@@ -634,6 +758,10 @@ th.num {
 }
 
 @media (max-width: 1080px) {
+  .workbench { grid-template-columns: minmax(0, 1fr); }
+  .workbench .run-panel { border-left: 0; border-top: 1px solid var(--hairline); }
+  .studio-intro { align-items: flex-start; flex-direction: column; gap: 0.75rem; }
+  .runtime-health { justify-content: flex-start; }
   .stage-grid {
     grid-template-columns: minmax(0, 1fr);
   }

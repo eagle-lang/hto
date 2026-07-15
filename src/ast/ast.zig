@@ -12,7 +12,19 @@ pub const Program = struct {
 
 pub const Declaration = union(enum) {
     task: TaskDeclaration,
+    function: FunctionDeclaration,
     pipeline: PipelineDeclaration,
+};
+
+/// A pure scalar helper callable from task kernels and other helper functions.
+/// Container parameters and side effects remain task-level concepts so calls
+/// can be lowered identically by the reference, LLVM, and Metal backends.
+pub const FunctionDeclaration = struct {
+    name: []const u8,
+    span: Span,
+    params: []Parameter,
+    return_type: TypeExpression,
+    body: Block,
 };
 
 /// A task is a schedulable unit. Its operations are intentionally restricted so
@@ -26,6 +38,9 @@ pub const TaskDeclaration = struct {
     output: ?Parameter,
     placement: Placement,
     operations: []Operation,
+    /// Structured user-authored kernel statements. Legacy primitive operations
+    /// remain in `operations`; a task may use one form, never both.
+    body: ?Block = null,
 };
 
 /// A pipeline contains one or more dependency chains. Multiple chains may
@@ -89,6 +104,87 @@ pub const DataParallelOperation = struct {
     operator: NameRef,
     output: NameRef,
     span: Span,
+};
+
+/// Structured kernel syntax used by programmable task bodies. These nodes are
+/// intentionally target-neutral: semantic analysis later decides whether a
+/// statement is portable to both LLVM and Metal or restricted to the CPU.
+pub const Block = struct {
+    statements: []const *Statement,
+    span: Span,
+};
+
+pub const Statement = union(enum) {
+    variable: VariableDeclaration,
+    assignment: Assignment,
+    conditional: Conditional,
+    loop: ForLoop,
+    return_value: ?*Expression,
+    expression: *Expression,
+};
+
+pub const VariableDeclaration = struct {
+    name: NameRef,
+    mutable: bool,
+    declared_type: ?TypeExpression,
+    initializer: *Expression,
+    span: Span,
+};
+
+pub const Assignment = struct {
+    target: *Expression,
+    value: *Expression,
+    span: Span,
+};
+
+pub const Conditional = struct {
+    condition: *Expression,
+    then_block: Block,
+    else_block: ?Block,
+    span: Span,
+};
+
+pub const ForLoop = struct {
+    index: NameRef,
+    start: *Expression,
+    end: *Expression,
+    parallel: bool,
+    body: Block,
+    span: Span,
+};
+
+pub const Expression = union(enum) {
+    integer: IntegerLiteral,
+    floating: FloatLiteral,
+    boolean: BooleanLiteral,
+    name: NameRef,
+    index: IndexExpression,
+    unary: UnaryExpression,
+    binary: BinaryExpression,
+    call: CallExpression,
+};
+
+pub const IntegerLiteral = struct { value: []const u8, span: Span };
+pub const FloatLiteral = struct { value: []const u8, span: Span };
+pub const BooleanLiteral = struct { value: bool, span: Span };
+pub const IndexExpression = struct { base: *Expression, indices: []const *Expression, span: Span };
+pub const UnaryExpression = struct { operator: UnaryOperator, operand: *Expression, span: Span };
+pub const BinaryExpression = struct { left: *Expression, operator: BinaryOperator, right: *Expression, span: Span };
+pub const CallExpression = struct { callee: NameRef, arguments: []const *Expression, span: Span };
+
+pub const UnaryOperator = enum { negate, logical_not };
+pub const BinaryOperator = enum {
+    add,
+    subtract,
+    multiply,
+    divide,
+    remainder,
+    equal,
+    not_equal,
+    less,
+    less_equal,
+    greater,
+    greater_equal,
 };
 
 pub const TypeExpression = union(enum) {

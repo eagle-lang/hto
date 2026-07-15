@@ -199,6 +199,9 @@ pub const Error = error{
     InvalidInput,
     BufferAllocationFailed,
     BufferReadFailed,
+    DivisionByZero,
+    IndexOutOfBounds,
+    InvalidStructuredKernel,
     OutOfMemory,
 };
 
@@ -272,7 +275,10 @@ pub const Session = struct {
             .f32_array => |data| self.createRawBuffer(.f32, data.ptr, data.len),
             .i32_array => |data| self.createRawBuffer(.i32, @ptrCast(data.ptr), data.len),
             .u32_array => |data| self.createRawBuffer(.u32, @ptrCast(data.ptr), data.len),
-            else => Error.UnsupportedType,
+            .f32_scalar => |*scalar| self.createRawBuffer(.f32, scalar, 1),
+            .i32_scalar => |*scalar| self.createRawBuffer(.i32, @ptrCast(scalar), 1),
+            .u32_scalar => |*scalar| self.createRawBuffer(.u32, @ptrCast(scalar), 1),
+            .i64_array, .i64_scalar, .u64_array, .u64_scalar, .f64_array, .f64_scalar => Error.UnsupportedType,
         };
     }
 
@@ -343,7 +349,9 @@ pub const Session = struct {
     ) Error!Timing {
         const handles = try allocator.alloc(?*anyopaque, inputs.len);
         for (inputs, handles) |input, *handle| {
-            if (input.element_count < length) return Error.MismatchedLengths;
+            // Scalar task arguments are represented by one-element constant
+            // buffers; container inputs must cover the complete dispatch.
+            if (input.element_count != 1 and input.element_count < length) return Error.MismatchedLengths;
             if (input.scalar != output.scalar) return Error.UnsupportedType;
             handle.* = input.handle;
         }
@@ -548,6 +556,14 @@ pub const Session = struct {
         const pipeline = graph.pipelines[0];
         for (pipeline.tasks) |task_id| {
             const task = graph.taskById(task_id);
+            if (task.structured_body != null) {
+                const symbol = try allocator.dupeZ(u8, task.name);
+                const execution = try self.runStructuredTask(allocator, symbol, graph, task, values);
+                gpu_total_ns += execution.gpu_ns;
+                values[@intCast(task.output.?)] = execution.value;
+                try timings.append(allocator, .{ .task = task.name, .host_ns = execution.host_ns, .gpu_ns = execution.gpu_ns });
+                continue;
+            }
             if (task.operations.len == 0) {
                 if (task.output != null) return Error.UnsupportedSourceTask;
                 continue;
@@ -643,6 +659,56 @@ pub const Session = struct {
             .gpu_ns = timing.gpu_ns,
         };
     }
+
+    pub fn runStructuredTask(
+        self: *Session,
+        allocator: std.mem.Allocator,
+        symbol: [:0]const u8,
+        graph: GraphIR.ProgramIR,
+        task: GraphIR.TaskIR,
+        values: []?Cpu.Value,
+    ) Error!KernelExecution {
+        const output_id = task.output orelse return Error.UnsupportedSourceTask;
+        var length: ?usize = null;
+        const input_buffers = try allocator.alloc(Buffer, task.inputs.len);
+        var initialized: usize = 0;
+        errdefer for (input_buffers[0..initialized]) |*buffer| buffer.deinit();
+        for (task.inputs, input_buffers) |input_id, *buffer| {
+            const value = values[@intCast(input_id)] orelse return Error.MissingValue;
+            if (valueArrayLength(value)) |array_length| {
+                if (length) |expected| {
+                    if (expected != array_length) return Error.MismatchedLengths;
+                } else length = array_length;
+            }
+            buffer.* = try self.createValueBuffer(value);
+            initialized += 1;
+        }
+        defer for (input_buffers) |*buffer| buffer.deinit();
+        const dispatch_length = length orelse return Error.UnresolvedShape;
+        const output_scalar = containerScalar(graph.bufferById(output_id).type_expr) orelse return Error.UnsupportedType;
+        var output_buffer = try self.createTypedBuffer(output_scalar, dispatch_length);
+        defer output_buffer.deinit();
+        const timing = try self.runBuffers(allocator, symbol, input_buffers, output_buffer, dispatch_length, false);
+        return .{
+            .value = try self.readValue(allocator, output_buffer, false),
+            .host_ns = timing.host_ns,
+            .gpu_ns = timing.gpu_ns,
+        };
+    }
+
+    /// Runs a structured parallel kernel with caller-owned resident buffers.
+    /// The calibration runner uses this entry point to measure execution
+    /// independently from upload, allocation, and readback.
+    pub fn runStructuredBuffers(
+        self: *Session,
+        allocator: std.mem.Allocator,
+        symbol: [:0]const u8,
+        inputs: []const Buffer,
+        output: Buffer,
+        element_count: usize,
+    ) Error!Timing {
+        return self.runBuffers(allocator, symbol, inputs, output, element_count, false);
+    }
 };
 
 fn requiredExternalBuffers(allocator: std.mem.Allocator, graph: GraphIR.ProgramIR) ![]bool {
@@ -685,6 +751,13 @@ fn valueArrayLength(value: Cpu.Value) ?usize {
         .i32_array => |array| array.len,
         .u32_array => |array| array.len,
         else => null,
+    };
+}
+
+fn containerScalar(type_expression: Ast.TypeExpression) ?Ast.ScalarType {
+    return switch (type_expression) {
+        .scalar => |scalar| scalar,
+        .array, .matrix => |child| containerScalar(child.*),
     };
 }
 

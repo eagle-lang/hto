@@ -284,8 +284,9 @@ void *hto_metal_submit_buffers(
         const NSUInteger input_bytes = length * sizeof(float);
         for (size_t i = 0; i < input_count; ++i) {
             id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)opaque_inputs[i];
-            if (buffer == nil || input_bytes > buffer.length) {
+            if (buffer == nil || (buffer.length != sizeof(float) && input_bytes > buffer.length)) {
                 set_error(error_message, @"invalid Metal input buffer");
+                [encoder endEncoding];
                 return NULL;
             }
             [encoder setBuffer:buffer offset:0 atIndex:i];
@@ -293,6 +294,7 @@ void *hto_metal_submit_buffers(
         const NSUInteger output_count = reduction ? 1 : length;
         if (output_count * sizeof(float) > output_buffer.length) {
             set_error(error_message, @"invalid Metal output buffer");
+            [encoder endEncoding];
             return NULL;
         }
         [encoder setBuffer:output_buffer offset:0 atIndex:input_count];
@@ -437,8 +439,9 @@ int hto_metal_run_buffers(
         const NSUInteger input_bytes = length * sizeof(float);
         for (size_t i = 0; i < input_count; ++i) {
             id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)opaque_inputs[i];
-            if (buffer == nil || input_bytes > buffer.length) {
+            if (buffer == nil || (buffer.length != sizeof(float) && input_bytes > buffer.length)) {
                 set_error(error_message, @"invalid Metal input buffer");
+                [encoder endEncoding];
                 return 4;
             }
             [encoder setBuffer:buffer offset:0 atIndex:i];
@@ -446,6 +449,7 @@ int hto_metal_run_buffers(
         const NSUInteger output_count = reduction ? 1 : length;
         if (output_count * sizeof(float) > output_buffer.length) {
             set_error(error_message, @"invalid Metal output buffer");
+            [encoder endEncoding];
             return 5;
         }
         [encoder setBuffer:output_buffer offset:0 atIndex:input_count];

@@ -28,10 +28,13 @@ pub const Kernel = struct {
     inputs: []const Parameter,
     output: Parameter,
     fused_map: ?GraphIR.FusedMap = null,
+    structured_body: ?Ast.Block = null,
+    functions: []const Ast.FunctionDeclaration = &.{},
 };
 
 pub const Program = struct {
     kernels: []const Kernel,
+    functions: []const Ast.FunctionDeclaration = &.{},
 };
 
 pub const LowerError = error{ UnsupportedType, InvalidOperation, OutOfMemory };
@@ -39,6 +42,28 @@ pub const LowerError = error{ UnsupportedType, InvalidOperation, OutOfMemory };
 pub fn lower(allocator: std.mem.Allocator, graph: GraphIR.ProgramIR) LowerError!Program {
     var kernels = try std.ArrayList(Kernel).initCapacity(allocator, 0);
     for (graph.tasks) |task| {
+        if (task.structured_body) |body| {
+            const output_buffer = graph.bufferById(task.output orelse return LowerError.InvalidOperation);
+            var structured_inputs = try std.ArrayList(Parameter).initCapacity(allocator, task.inputs.len);
+            for (task.inputs, 0..) |buffer_id, index| {
+                const buffer = graph.bufferById(buffer_id);
+                try structured_inputs.append(allocator, .{
+                    .name = if (index < task.input_names.len) task.input_names[index] else buffer.name,
+                    .type = try lowerType(buffer.type_expr),
+                    .shape = buffer.shape,
+                });
+            }
+            try kernels.append(allocator, .{
+                .name = task.name,
+                .kind = .structured,
+                .opcode = .identity,
+                .inputs = try structured_inputs.toOwnedSlice(allocator),
+                .output = .{ .name = output_buffer.name, .type = try lowerType(output_buffer.type_expr), .shape = output_buffer.shape },
+                .structured_body = body,
+                .functions = graph.functions,
+            });
+            continue;
+        }
         for (task.operations) |operation| {
             var inputs = try std.ArrayList(Parameter).initCapacity(allocator, operation.inputs.len);
             for (operation.inputs) |buffer_id| {
@@ -64,7 +89,7 @@ pub fn lower(allocator: std.mem.Allocator, graph: GraphIR.ProgramIR) LowerError!
             });
         }
     }
-    return .{ .kernels = try kernels.toOwnedSlice(allocator) };
+    return .{ .kernels = try kernels.toOwnedSlice(allocator), .functions = graph.functions };
 }
 
 fn lowerType(type_expr: Ast.TypeExpression) LowerError!Type {
@@ -83,7 +108,7 @@ fn lowerType(type_expr: Ast.TypeExpression) LowerError!Type {
 
 fn lowerScalar(scalar: Ast.ScalarType) LowerError!Ast.ScalarType {
     return switch (scalar) {
-        .i32, .u32, .f32 => scalar,
+        .i32, .u32, .f32, .i64, .u64, .f64 => scalar,
         else => LowerError.UnsupportedType,
     };
 }
@@ -127,4 +152,39 @@ test "Kernel IR preserves integer scalar kinds and matrix shapes" {
     try testing.expectEqual(Ast.ScalarType.i32, program.kernels[0].output.type.scalar);
     try testing.expectEqual(Container.matrix, program.kernels[0].output.type.container);
     try testing.expectEqualStrings("m", program.kernels[0].output.shape.matrix.rows.symbolic);
+}
+
+test "Kernel IR identifies structured kernels without pretending they are maps" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const Lexer = @import("../lexer/lexer.zig").Lexer;
+    const Parser = @import("../parser/parser.zig").Parser;
+    const lexer = try Lexer.init(
+        allocator,
+        "task copy(a: array<f32>[n]) -> out: array<f32>[n] { parallel for i in 0..n { out[i] = a[i]; } }",
+    );
+    const parser = try Parser.init(allocator, lexer);
+    const ast_program = try parser.parse();
+    var graph_builder = GraphIR.Builder.init(allocator);
+    const graph = try graph_builder.lowerProgram(ast_program);
+    const program = try lower(allocator, graph);
+    try testing.expectEqual(GraphIR.OperationKind.structured, program.kernels[0].kind);
+    try testing.expect(program.kernels[0].structured_body != null);
+}
+
+test "Kernel IR preserves wide executable scalar types" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const Lexer = @import("../lexer/lexer.zig").Lexer;
+    const Parser = @import("../parser/parser.zig").Parser;
+    const lexer = try Lexer.init(allocator, "task copy(a: array<f64>[n]) -> out: array<f64>[n] { parallel for i in 0..n { out[i] = a[i]; } }");
+    const parser = try Parser.init(allocator, lexer);
+    const ast_program = try parser.parse();
+    var graph_builder = GraphIR.Builder.init(allocator);
+    const graph = try graph_builder.lowerProgram(ast_program);
+    const program = try lower(allocator, graph);
+    try testing.expectEqual(Ast.ScalarType.f64, program.kernels[0].output.type.scalar);
+    try testing.expect(!graph.tasks[0].gpu_legal);
 }

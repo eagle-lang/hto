@@ -20,7 +20,7 @@ function readRoute(): Route {
 const links: { href: string; label: string; page: Route["page"] }[] = [
   { href: "#/", label: "Studio", page: "studio" },
   { href: "#/results", label: "Results", page: "results" },
-  { href: "#/image", label: "Image lab", page: "image" },
+  { href: "#/image", label: "Labs", page: "image" },
   { href: "#/docs", label: "Docs", page: "docs" },
 ];
 

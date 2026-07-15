@@ -159,6 +159,21 @@ pub fn run(
     var rows = try std.ArrayList(Row).initCapacity(allocator, 0);
     var rng = Statistics.Rng.init(options.seed);
     for (graph.tasks) |task| {
+        if (task.structured_body != null) {
+            for (options.sizes) |size| try measureStructuredTask(
+                allocator,
+                io,
+                graph,
+                task,
+                size,
+                options,
+                &llvm_session,
+                &metal_session,
+                &rng,
+                &rows,
+            );
+            continue;
+        }
         if (task.operations.len == 0) continue;
         for (task.operations) |operation| {
             for (options.sizes) |size| try measureOperation(
@@ -394,7 +409,7 @@ pub fn calibratedTaskCosts(
     const upload_fit = averageTransferFit(models, .upload);
     const readback_fit = averageTransferFit(models, .readback);
     for (graph.tasks, costs) |task, *cost| {
-        if (task.operations.len == 0) {
+        if (task.operations.len == 0 and task.structured_body == null) {
             const input_bytes = if (task.inputs.len == 0)
                 0
             else
@@ -411,8 +426,12 @@ pub fn calibratedTaskCosts(
             };
             continue;
         }
-        const operation = task.operations[0];
-        const model = findModel(models, task.name, @tagName(operation.opcode)) orelse
+        const operation = if (task.structured_body != null)
+            structuredOperation(task)
+        else
+            task.operations[0];
+        const model_opcode = if (task.structured_body != null) "structured" else @tagName(operation.opcode);
+        const model = findModel(models, task.name, model_opcode) orelse
             return error.MissingCalibrationModel;
         const execution_units: u64 = if (std.mem.eql(u8, model.execution_unit, "estimated_operations"))
             Scheduler.operationWorkUnits(operation, @intCast(element_count))
@@ -695,6 +714,162 @@ fn measureOperation(
     if (!comparison.passed) return error.CorrectnessValidationFailed;
 }
 
+/// Measures one user-written parallel task with the same separation used for
+/// fixed operations: resident execution is timed independently from upload,
+/// output allocation, and readback. This keeps calibrated scheduler costs
+/// meaningful after HTO's language grew beyond its original fixed primitives.
+fn measureStructuredTask(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    graph: GraphIR.ProgramIR,
+    task: GraphIR.TaskIR,
+    size: usize,
+    options: Options,
+    llvm_session: *Llvm.Session,
+    metal_session: *Metal.Session,
+    rng: *Statistics.Rng,
+    rows: *std.ArrayList(Row),
+) !void {
+    const base_values = try makeStructuredValues(allocator, graph, task, size);
+    const symbol = try allocator.dupeZ(u8, task.name);
+    const resident_inputs = try allocator.alloc(Metal.Buffer, task.inputs.len);
+    for (task.inputs, resident_inputs) |input_id, *buffer|
+        buffer.* = try metal_session.createValueBuffer(base_values[@intCast(input_id)] orelse return error.MissingValue);
+    defer for (resident_inputs) |*buffer| buffer.deinit();
+    var resident_output = try metal_session.createBuffer(null, size);
+    defer resident_output.deinit();
+
+    const total_rounds = options.warmups + options.repetitions;
+    for (0..total_rounds) |round| {
+        const is_warmup = round < options.warmups;
+        const repetition = if (is_warmup) round else round - options.warmups;
+        var order = [_]Configuration{ .cpu_llvm, .gpu_metal };
+        if (rng.next() & 1 == 1) std.mem.swap(Configuration, &order[0], &order[1]);
+        for (order, 0..) |configuration, order_index| {
+            var trial_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer trial_arena.deinit();
+            const values = try cloneValueTable(trial_arena.allocator(), base_values);
+            var row = Row{
+                .task = task.name,
+                .opcode = "structured",
+                .configuration = @tagName(configuration),
+                .input_count = task.inputs.len,
+                .input_size = size,
+                .output_size = size,
+                .work_units = @intCast(size),
+                .repetition = repetition,
+                .order_index = order_index,
+                .is_warmup = is_warmup,
+                .execution_ns = 0,
+                .gpu_device_ns = 0,
+                .upload_ns = 0,
+                .allocation_ns = 0,
+                .readback_ns = 0,
+            };
+            switch (configuration) {
+                .cpu_llvm => row.execution_ns = try llvm_session.runStructuredTask(
+                    trial_arena.allocator(),
+                    graph,
+                    task,
+                    values,
+                ),
+                .gpu_metal => {
+                    const execution = try metal_session.runStructuredBuffers(
+                        trial_arena.allocator(),
+                        symbol,
+                        resident_inputs,
+                        resident_output,
+                        size,
+                    );
+                    row.execution_ns = execution.host_ns;
+                    row.gpu_device_ns = execution.gpu_ns;
+                    if (!is_warmup) {
+                        const upload_start = std.Io.Clock.Timestamp.now(io, .awake);
+                        for (task.inputs) |input_id| {
+                            var uploaded = try metal_session.createValueBuffer(values[@intCast(input_id)] orelse return error.MissingValue);
+                            uploaded.deinit();
+                        }
+                        row.upload_ns = elapsed(upload_start, io);
+
+                        const allocation_start = std.Io.Clock.Timestamp.now(io, .awake);
+                        var allocated = try metal_session.createBuffer(null, size);
+                        row.allocation_ns = elapsed(allocation_start, io);
+                        allocated.deinit();
+
+                        const readback_start = std.Io.Clock.Timestamp.now(io, .awake);
+                        _ = try metal_session.readValue(trial_arena.allocator(), resident_output, false);
+                        row.readback_ns = elapsed(readback_start, io);
+                    }
+                },
+            }
+            try rows.append(allocator, row);
+        }
+    }
+
+    var validation = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer validation.deinit();
+    const cpu_values = try cloneValueTable(validation.allocator(), base_values);
+    _ = try llvm_session.runStructuredTask(validation.allocator(), graph, task, cpu_values);
+    _ = try metal_session.runStructuredBuffers(validation.allocator(), symbol, resident_inputs, resident_output, size);
+    const gpu_value = try metal_session.readValue(validation.allocator(), resident_output, false);
+    const output_id = task.output orelse return error.MissingValue;
+    const comparison = try Llvm.compare(
+        .{ .name = graph.bufferById(output_id).name, .value = cpu_values[@intCast(output_id)] orelse return error.MissingValue },
+        .{ .name = graph.bufferById(output_id).name, .value = gpu_value },
+        1e-5,
+        1e-4,
+    );
+    if (!comparison.passed) return error.CorrectnessValidationFailed;
+}
+
+fn makeStructuredValues(
+    allocator: std.mem.Allocator,
+    graph: GraphIR.ProgramIR,
+    task: GraphIR.TaskIR,
+    size: usize,
+) ![]?Cpu.Value {
+    const values = try allocator.alloc(?Cpu.Value, graph.buffers.len);
+    @memset(values, null);
+    for (task.inputs, 0..) |input_id, input_index| {
+        const buffer = graph.bufferById(input_id);
+        values[@intCast(input_id)] = switch (buffer.type_expr) {
+            .scalar => |scalar| switch (scalar) {
+                .f32 => .{ .f32_scalar = 0.5 + @as(f32, @floatFromInt(input_index)) * 0.125 },
+                else => return error.UnsupportedType,
+            },
+            .array => |child| switch (child.*) {
+                .scalar => |scalar| switch (scalar) {
+                    .f32 => generated: {
+                        const input = try allocator.alloc(f32, size);
+                        for (input, 0..) |*value, index|
+                            value.* = @as(f32, @floatFromInt((index + input_index * 17) % 1024)) / 1024.0;
+                        break :generated .{ .f32_array = input };
+                    },
+                    else => return error.UnsupportedType,
+                },
+                else => return error.UnsupportedType,
+            },
+            else => return error.UnsupportedType,
+        };
+    }
+    return values;
+}
+
+fn cloneValueTable(allocator: std.mem.Allocator, source: []const ?Cpu.Value) ![]?Cpu.Value {
+    const values = try allocator.alloc(?Cpu.Value, source.len);
+    for (source, values) |value, *destination|
+        destination.* = if (value) |present| try cloneValue(allocator, present) else null;
+    return values;
+}
+
+fn cloneValue(allocator: std.mem.Allocator, value: Cpu.Value) !Cpu.Value {
+    return switch (value) {
+        .f32_scalar => |scalar| .{ .f32_scalar = scalar },
+        .f32_array => |array| .{ .f32_array = try allocator.dupe(f32, array) },
+        else => error.UnsupportedType,
+    };
+}
+
 fn makeValues(
     allocator: std.mem.Allocator,
     graph: GraphIR.ProgramIR,
@@ -714,6 +889,30 @@ const Metric = enum { cpu, gpu_host, gpu_device, upload, allocation, readback, c
 fn fitModels(allocator: std.mem.Allocator, graph: GraphIR.ProgramIR, rows: []const Row) ![]OperationModel {
     var models = try std.ArrayList(OperationModel).initCapacity(allocator, 0);
     for (graph.tasks) |task| {
+        if (task.structured_body != null) {
+            const operation = structuredOperation(task);
+            const cpu = fit(rows, task.name, .cpu);
+            const gpu_host = fit(rows, task.name, .gpu_host);
+            const gpu_device = fit(rows, task.name, .gpu_device);
+            const upload = fit(rows, task.name, .upload);
+            const allocation = fit(rows, task.name, .allocation);
+            const readback = fit(rows, task.name, .readback);
+            const cold_gpu = fit(rows, task.name, .cold_gpu);
+            try models.append(allocator, .{
+                .task = task.name,
+                .opcode = "structured",
+                .upload_aggregation = "combined_inputs",
+                .cpu_execution = cpu,
+                .gpu_host_execution = gpu_host,
+                .gpu_device_execution = gpu_device,
+                .upload_per_byte = scaleXToBytes(upload),
+                .allocation_per_byte = scaleXToBytes(allocation),
+                .readback_per_byte = scaleXToBytes(readback),
+                .resident_crossover_elements = crossoverElements(operation, cpu, gpu_host),
+                .cold_crossover_elements = crossoverElements(operation, cpu, cold_gpu),
+            });
+            continue;
+        }
         if (task.operations.len == 0) continue;
         for (task.operations) |operation| {
             const cpu = fit(rows, task.name, .cpu);
@@ -739,6 +938,15 @@ fn fitModels(allocator: std.mem.Allocator, graph: GraphIR.ProgramIR, rows: []con
         }
     }
     return models.toOwnedSlice(allocator);
+}
+
+fn structuredOperation(task: GraphIR.TaskIR) GraphIR.OperationIR {
+    return .{
+        .kind = .structured,
+        .opcode = .identity,
+        .inputs = task.inputs,
+        .output = task.output.?,
+    };
 }
 
 fn fit(rows: []const Row, task: []const u8, metric: Metric) LinearFit {

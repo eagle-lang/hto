@@ -17,6 +17,17 @@ export function Studio() {
   const [running, setRunning] = useState(false);
 
   useEffect(() => {
+    const shortcut = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+        event.preventDefault();
+        if (!running && source) void run();
+      }
+    };
+    addEventListener("keydown", shortcut);
+    return () => removeEventListener("keydown", shortcut);
+  });
+
+  useEffect(() => {
     api
       .examples()
       .then((payload) => {
@@ -52,12 +63,22 @@ export function Studio() {
 
   return (
     <>
-      <p className="kicker">LOCAL COMPILER · NOTHING SIMULATED</p>
-      <h1>Write the pipeline. Watch every stage.</h1>
-      <p className="dim" style={{ maxWidth: "46rem" }}>
-        The editor compiles real HTO source through the binary at <code>zig-out/bin/hto</code>: validation, AST,
-        dependency graph, LLVM IR, Metal shaders, and a deterministic CPU reference execution.
-      </p>
+      <div className="studio-intro">
+        <div>
+          <p className="kicker">COMPILER WORKBENCH · LOCAL EXECUTION</p>
+          <h1>Trace HTO from source to scheduled execution.</h1>
+          <p className="dim">
+            Edit real HTO, compile it through the native toolchain, inspect every intermediate artifact, and export a
+            reproducible run record for analysis or demonstration.
+          </p>
+        </div>
+        <div className="runtime-health" aria-label="Runtime capabilities">
+          <span><i className="health-dot" /> compiler connected</span>
+          <span>LLVM 21</span>
+          <span>Metal-aware</span>
+          <span>local process sandbox</span>
+        </div>
+      </div>
 
       <div className="example-strip" role="tablist" aria-label="Example programs">
         <span className="label">EXAMPLES</span>
@@ -68,16 +89,19 @@ export function Studio() {
         ))}
       </div>
 
-      <div className="studio-grid">
-        <section className="panel" aria-label="Editor">
+      <div className="workbench">
+        <section className="panel source-panel" aria-label="Editor">
           <div className="panel-head">
-            <span>main.hto</span>
-            <span>{source.split("\n").length} lines</span>
+            <span className="file-tab"><b>HTO</b> main.hto <em>●</em></span>
+            <span>{source.split("\n").length} lines · UTF-8 · spaces: 4</span>
           </div>
           <Editor value={source} onChange={setSource} />
+          <div className="editor-status">
+            <span>HTO language mode</span><span>Ln {source.split("\n").length}, Col 1</span><span>No client-side simulation</span>
+          </div>
         </section>
 
-        <section className="panel" aria-label="Run controls">
+        <aside className="panel run-panel" aria-label="Run controls">
           <div className="panel-head">
             <span>Execute</span>
             <span className="tag cpu">native cli</span>
@@ -105,6 +129,7 @@ export function Studio() {
             <button className="btn primary" disabled={running || !source} onClick={run}>
               {running ? "Compiling…" : "▶ Compile & run"}
             </button>
+            <span className="shortcut">⌘/Ctrl + Enter</span>
             <p className="faint">
               One deterministic pass: check → inspect-ast → inspect → emit-llvm → emit-metal → run. Custom bindings
               replace generated example inputs. Measured multi-policy statistics live on the Results page, with their
@@ -116,7 +141,11 @@ export function Studio() {
               </div>
             )}
           </div>
-        </section>
+          <div className="security-note">
+            <strong>Execution boundary</strong>
+            <span>64 KiB source limit · 15 s process timeout · no shell invocation · local files only</span>
+          </div>
+        </aside>
       </div>
 
       {result ? (
@@ -143,19 +172,44 @@ export function Studio() {
 
 function Editor({ value, onChange }: { value: string; onChange(next: string): void }) {
   const gutter = value.split("\n").map((_, index) => index + 1).join("\n");
+  const code = useRef<HTMLPreElement>(null);
+  const textarea = useRef<HTMLTextAreaElement>(null);
+  function syncScroll() {
+    if (!code.current || !textarea.current) return;
+    code.current.scrollTop = textarea.current.scrollTop;
+    code.current.scrollLeft = textarea.current.scrollLeft;
+  }
   return (
     <div className="editor">
       <div className="gutter" aria-hidden="true">
         {gutter}
       </div>
-      <textarea
+      <div className="code-layer">
+      <pre ref={code} className="highlight" aria-hidden="true"><code>{highlightHto(value)}</code></pre>
+      <textarea ref={textarea}
         value={value}
         onChange={(event) => onChange(event.target.value)}
+        onScroll={syncScroll}
         spellCheck={false}
         aria-label="HTO source editor"
       />
+      </div>
     </div>
   );
+}
+
+function highlightHto(source: string) {
+  const token = /(\b(?:task|pipeline|fn|parallel|for|in|if|else|return|let|var|array|matrix|true|false)\b|@(?:auto|cpu|gpu)\b|\b(?:f32|f64|i32|i64|u32|u64|bool)\b|\b\d+(?:\.\d+)?\b|#[^\n]*|"[^"\n]*")/g;
+  return source.split(token).map((part, index) => {
+    let kind = "";
+    if (/^#/.test(part)) kind = "comment";
+    else if (/^@/.test(part)) kind = "annotation";
+    else if (/^(?:f32|f64|i32|i64|u32|u64|bool)$/.test(part)) kind = "type";
+    else if (/^\d/.test(part)) kind = "number";
+    else if (/^"/.test(part)) kind = "string";
+    else if (/^(?:task|pipeline|fn|parallel|for|in|if|else|return|let|var|array|matrix|true|false)$/.test(part)) kind = "keyword";
+    return kind ? <span className={`syntax-${kind}`} key={index}>{part}</span> : part;
+  });
 }
 
 function StageStudio({ result }: { result: RunResult }) {
@@ -215,6 +269,13 @@ function StageStudio({ result }: { result: RunResult }) {
       </div>
       <div className="progress" aria-hidden="true">
         <i style={{ width: `${((active + 1) / result.stages.length) * 100}%` }} />
+      </div>
+      <div className="artifact-tabs" role="tablist" aria-label="Compiler artifacts">
+        {result.stages.map((item, index) => (
+          <button role="tab" aria-selected={index === active} className={index === active ? "active" : ""} onClick={() => jump(index)} key={item.id}>
+            {item.layer}<span className={item.ok ? "tab-ok" : "tab-bad"}>{item.ok ? "●" : "!"}</span>
+          </button>
+        ))}
       </div>
       <div className="stage-grid">
         <nav className="stage-rail" aria-label="Stages">

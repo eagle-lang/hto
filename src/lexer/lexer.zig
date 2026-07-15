@@ -304,6 +304,28 @@ test "Lexer - scans stencil keyword and identifiers with underscores or digits" 
     lex.close();
 }
 
+test "Lexer - scans programmable kernel punctuation, control flow, and decimals" {
+    const source = "parallel for i in 0..n { let x: f32 = 1.5 * input[i] + 2; if x >= 0.0 { output[i] = x; } else { output[i] = -x; } }";
+    const lex = try Lexer.init(std.testing.allocator_instance.allocator(), source);
+    const output = try lex.scan();
+    defer lex.close();
+
+    try expectToken(output.items[0], .Parallel, "parallel");
+    try expectToken(output.items[1], .For, "for");
+    try expectToken(output.items[3], .In, "in");
+    try expectToken(output.items[5], .DotDot, "..");
+    var saw_float = false;
+    var saw_greater_equal = false;
+    var saw_minus = false;
+    for (output.items) |token| switch (token.Kind()) {
+        .FloatLiteral => saw_float = true,
+        .GreaterEqual => saw_greater_equal = true,
+        .Minus => saw_minus = true,
+        else => {},
+    };
+    try testing.expect(saw_float and saw_greater_equal and saw_minus);
+}
+
 test "Lexer - scans integer literals as number tokens" {
     const source = "0 42 1024";
     const lex = try Lexer.init(std.testing.allocator_instance.allocator(), source);

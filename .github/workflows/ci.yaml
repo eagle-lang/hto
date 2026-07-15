@@ -17,9 +17,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
+  linux:
     runs-on: ubuntu-24.04
-    name: Build and Test
+    name: Linux build, tests, and Metal stub
 
     steps:
       - uses: actions/checkout@v4
@@ -37,3 +37,30 @@ jobs:
 
       - name: Run tests
         run: zig build test -Dllvm-prefix=/usr/lib/llvm-21
+
+      - name: Verify Metal fails explicitly on Linux
+        run: |
+          set +e
+          output=$(zig build run -Dllvm-prefix=/usr/lib/llvm-21 -- run-metal examples/vector_addition.hto a=1,2 b=3,4 2>&1)
+          status=$?
+          set -e
+          test "$status" -ne 0
+          echo "$output" | grep -F "Metal GPU execution is unavailable"
+
+  macos:
+    runs-on: macos-15
+    name: macOS build, tests, and Metal linkage
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+
+      - name: Install LLVM 21
+        run: brew install llvm@21
+
+      - name: Run tests
+        run: zig build test -Dllvm-prefix="$(brew --prefix llvm@21)"
+
+      - name: Exercise Metal code generation and linkage
+        run: zig build run -Dllvm-prefix="$(brew --prefix llvm@21)" -- emit-metal examples/vector_addition.hto

@@ -63,6 +63,8 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
+    const conformance_step = b.step("conformance", "Run HTO structured-language conformance fixtures");
+    conformance_step.dependOn(&run_mod_tests.step);
 
     // These black-box checks exercise argument parsing, file I/O, the complete
     // frontend, graph rendering, and LLVM emission through the installed CLI.
@@ -135,12 +137,66 @@ pub fn build(b: *std.Build) void {
         .{ .path = "examples/gallery/fork_join.hto", .summary = "checked examples/gallery/fork_join.hto: 5 task(s), 5 buffer(s), 1 pipeline(s)\n" },
         .{ .path = "examples/gallery/event_driven_release.hto", .summary = "checked examples/gallery/event_driven_release.hto: 6 task(s), 6 buffer(s), 1 pipeline(s)\n" },
         .{ .path = "examples/gallery/bounded_workers.hto", .summary = "checked examples/gallery/bounded_workers.hto: 6 task(s), 6 buffer(s), 1 pipeline(s)\n" },
+        .{ .path = "examples/conformance/nested_functions.hto", .summary = "checked examples/conformance/nested_functions.hto: 2 task(s), 4 buffer(s), 1 pipeline(s)\n" },
+        .{ .path = "examples/conformance/nested_loops.hto", .summary = "checked examples/conformance/nested_loops.hto: 2 task(s), 2 buffer(s), 1 pipeline(s)\n" },
+        .{ .path = "examples/conformance/branching.hto", .summary = "checked examples/conformance/branching.hto: 2 task(s), 2 buffer(s), 1 pipeline(s)\n" },
+        .{ .path = "examples/structured_wide_scalars.hto", .summary = "checked examples/structured_wide_scalars.hto: 2 task(s), 3 buffer(s), 1 pipeline(s)\n" },
+        .{ .path = "examples/structured_i64.hto", .summary = "checked examples/structured_i64.hto: 2 task(s), 3 buffer(s), 1 pipeline(s)\n" },
     };
     for (practical_examples) |example| {
         const check = b.addRunArtifact(exe);
         check.addArgs(&.{ "check", example.path });
         check.expectStdOutEqual(example.summary);
         test_step.dependOn(&check.step);
+    }
+
+    // Structured-language execution checks validate observable semantics, not
+    // merely acceptance by the frontend.
+    const structured_cases = [_]struct {
+        args: []const []const u8,
+        expected: []const u8,
+    }{
+        .{
+            .args = &.{ "run", "examples/conformance/nested_functions.hto", "input=-2,3,-4", "scale=2", "bias=1" },
+            .expected = "Result output: [0, 7, 0]\n",
+        },
+        .{
+            .args = &.{ "run", "examples/conformance/nested_loops.hto", "input=1,2,-3" },
+            .expected = "Result output: [4, 8, -12]\n",
+        },
+        .{
+            .args = &.{ "run", "examples/conformance/branching.hto", "input=-9,0,12" },
+            .expected = "Result output: [-1, 0, 1]\n",
+        },
+        .{
+            .args = &.{ "run", "examples/structured_wide_scalars.hto", "samples=1.5,-2,4", "offset=0.5" },
+            .expected = "Result output: [2.75, 4.5, 16.5]\n",
+        },
+        .{
+            .args = &.{ "run", "examples/structured_i64.hto", "input=3000000000,-4,7", "scale=2" },
+            .expected = "Result output: [6000000000, -8, 14]\n",
+        },
+    };
+    for (structured_cases) |case| {
+        const run_case = b.addRunArtifact(exe);
+        run_case.addArgs(case.args);
+        run_case.expectStdOutEqual(case.expected);
+        test_step.dependOn(&run_case.step);
+        conformance_step.dependOn(&run_case.step);
+    }
+
+    const invalid_cases = [_][]const u8{
+        "examples/conformance/invalid_missing_assignment.hto",
+        "examples/conformance/invalid_unknown_function.hto",
+        "examples/conformance/invalid_function_return.hto",
+        "examples/conformance/invalid_gpu_structure.hto",
+    };
+    for (invalid_cases) |path| {
+        const reject_case = b.addRunArtifact(exe);
+        reject_case.addArgs(&.{ "check", path });
+        reject_case.expectExitCode(4);
+        test_step.dependOn(&reject_case.step);
+        conformance_step.dependOn(&reject_case.step);
     }
 }
 

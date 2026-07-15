@@ -44,7 +44,7 @@ describe("executionArguments", () => {
 
   it("makes heat diffusion a square grid with matching --dim bindings", () => {
     const generated = executionArguments("Heat diffusion", 10_000);
-    const side = Math.floor(Math.sqrt(10_000));
+    const side = 96; // server safety cap for generated two-dimensional workloads
     expect(generated.args[0]).toBe(`--dim=height=${side}`);
     expect(generated.args[1]).toBe(`--dim=width=${side}`);
     expect(generated.actualSize).toBe(side * side);

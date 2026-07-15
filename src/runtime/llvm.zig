@@ -1,6 +1,7 @@
 const std = @import("std");
 const GraphIR = @import("../ir/tir.zig");
 const Cpu = @import("cpu.zig");
+const Ast = @import("../ast/ast.zig");
 
 pub const TaskTiming = struct {
     task: []const u8,
@@ -34,6 +35,9 @@ pub const Error = error{
     UnresolvedShape,
     InvalidInput,
     ResultTypeMismatch,
+    DivisionByZero,
+    IndexOutOfBounds,
+    InvalidStructuredKernel,
     OutOfMemory,
 };
 
@@ -50,6 +54,26 @@ const MatmulF32Fn = *const fn ([*]const f32, [*]const f32, [*]f32, u64, u64, u64
 const MatmulI32Fn = *const fn ([*]const i32, [*]const i32, [*]i32, u64, u64, u64) callconv(.c) void;
 const MatmulU32Fn = *const fn ([*]const u32, [*]const u32, [*]u32, u64, u64, u64) callconv(.c) void;
 const StencilF32Fn = *const fn ([*]const f32, [*]f32, u64, u64) callconv(.c) void;
+const Structured1F32Fn = *const fn ([*]const f32, [*]f32, u64) callconv(.c) void;
+const Structured1ScalarF32Fn = *const fn ([*]const f32, f32, [*]f32, u64) callconv(.c) void;
+const Structured1TwoScalarF32Fn = *const fn ([*]const f32, f32, f32, [*]f32, u64) callconv(.c) void;
+const Structured2F32Fn = *const fn ([*]const f32, [*]const f32, [*]f32, u64) callconv(.c) void;
+const Structured2ScalarF32Fn = *const fn ([*]const f32, [*]const f32, f32, [*]f32, u64) callconv(.c) void;
+const Structured1I32Fn = *const fn ([*]const i32, [*]i32, u64) callconv(.c) void;
+const Structured2I32Fn = *const fn ([*]const i32, [*]const i32, [*]i32, u64) callconv(.c) void;
+const Structured1U32Fn = *const fn ([*]const u32, [*]u32, u64) callconv(.c) void;
+const Structured2U32Fn = *const fn ([*]const u32, [*]const u32, [*]u32, u64) callconv(.c) void;
+const Structured1I64Fn = *const fn ([*]const i64, [*]i64, u64) callconv(.c) void;
+const Structured1ScalarI64Fn = *const fn ([*]const i64, i64, [*]i64, u64) callconv(.c) void;
+const Structured2I64Fn = *const fn ([*]const i64, [*]const i64, [*]i64, u64) callconv(.c) void;
+const Structured1U64Fn = *const fn ([*]const u64, [*]u64, u64) callconv(.c) void;
+const Structured1ScalarU64Fn = *const fn ([*]const u64, u64, [*]u64, u64) callconv(.c) void;
+const Structured2U64Fn = *const fn ([*]const u64, [*]const u64, [*]u64, u64) callconv(.c) void;
+const Structured1F64Fn = *const fn ([*]const f64, [*]f64, u64) callconv(.c) void;
+const Structured1ScalarF64Fn = *const fn ([*]const f64, f64, [*]f64, u64) callconv(.c) void;
+const Structured1TwoScalarF64Fn = *const fn ([*]const f64, f64, f64, [*]f64, u64) callconv(.c) void;
+const Structured2F64Fn = *const fn ([*]const f64, [*]const f64, [*]f64, u64) callconv(.c) void;
+const Structured2ScalarF64Fn = *const fn ([*]const f64, [*]const f64, f64, [*]f64, u64) callconv(.c) void;
 
 /// A reusable loaded library. Benchmarks keep one session alive across warm-up
 /// and measured trials so dynamic loading never contaminates kernel samples.
@@ -94,6 +118,15 @@ pub const Session = struct {
         const pipeline = graph.pipelines[0];
         for (pipeline.tasks) |task_id| {
             const task = graph.taskById(task_id);
+            if (task.structured_body != null) {
+                const symbol = try allocator.dupeZ(u8, task.name);
+                const start = std.Io.Clock.Timestamp.now(self.io, .awake);
+                try executeStructuredTask(allocator, &self.library, symbol, graph, task, values);
+                const nanoseconds = elapsed(start, self.io);
+                kernel_total_ns += nanoseconds;
+                try timings.append(allocator, .{ .task = task.name, .nanoseconds = nanoseconds });
+                continue;
+            }
             if (task.operations.len == 0) {
                 if (task.output != null) return Error.UnsupportedSourceTask;
                 continue;
@@ -139,7 +172,210 @@ pub const Session = struct {
         try executeOperation(allocator, &self.library, symbol, operation, values);
         return elapsed(start, self.io);
     }
+
+    /// Executes one structured task through the same AOT module used by the
+    /// whole-pipeline runtime. Hybrid schedulers call this after materializing
+    /// the task's inputs on the host.
+    pub fn runStructuredTask(
+        self: *Session,
+        allocator: std.mem.Allocator,
+        graph: GraphIR.ProgramIR,
+        task: GraphIR.TaskIR,
+        values: []?Cpu.Value,
+    ) Error!u64 {
+        if (task.structured_body == null) return Error.UnsupportedSourceTask;
+        const symbol = try allocator.dupeZ(u8, task.name);
+        const start = std.Io.Clock.Timestamp.now(self.io, .awake);
+        try executeStructuredTask(allocator, &self.library, symbol, graph, task, values);
+        return elapsed(start, self.io);
+    }
 };
+
+fn executeStructuredTask(
+    allocator: std.mem.Allocator,
+    library: *std.DynLib,
+    symbol: [:0]const u8,
+    graph: GraphIR.ProgramIR,
+    task: GraphIR.TaskIR,
+    values: []?Cpu.Value,
+) Error!void {
+    const output_id = task.output orelse return Error.UnsupportedSourceTask;
+    const output_buffer = graph.bufferById(output_id);
+    var array_ids: [2]GraphIR.BufferId = undefined;
+    var array_count: usize = 0;
+    var scalar_f32: [2]f32 = undefined;
+    var scalar_f32_count: usize = 0;
+    var scalar_i64: ?i64 = null;
+    var scalar_u64: ?u64 = null;
+    var scalar_f64: [2]f64 = undefined;
+    var scalar_f64_count: usize = 0;
+    var length: ?usize = null;
+    for (task.inputs) |input_id| {
+        const value = values[@intCast(input_id)] orelse return Error.MissingValue;
+        switch (value) {
+            .f32_array => |array| {
+                if (array_count >= array_ids.len) return Error.UnsupportedSourceTask;
+                if (length) |expected| {
+                    if (expected != array.len) return Error.MismatchedLengths;
+                } else length = array.len;
+                array_ids[array_count] = input_id;
+                array_count += 1;
+            },
+            .i32_array => |array| {
+                if (array_count >= array_ids.len) return Error.UnsupportedSourceTask;
+                if (length) |expected| {
+                    if (expected != array.len) return Error.MismatchedLengths;
+                } else length = array.len;
+                array_ids[array_count] = input_id;
+                array_count += 1;
+            },
+            .u32_array => |array| {
+                if (array_count >= array_ids.len) return Error.UnsupportedSourceTask;
+                if (length) |expected| {
+                    if (expected != array.len) return Error.MismatchedLengths;
+                } else length = array.len;
+                array_ids[array_count] = input_id;
+                array_count += 1;
+            },
+            .i64_array => |array| {
+                if (array_count >= array_ids.len) return Error.UnsupportedSourceTask;
+                if (length) |expected| {
+                    if (expected != array.len) return Error.MismatchedLengths;
+                } else length = array.len;
+                array_ids[array_count] = input_id;
+                array_count += 1;
+            },
+            .u64_array => |array| {
+                if (array_count >= array_ids.len) return Error.UnsupportedSourceTask;
+                if (length) |expected| {
+                    if (expected != array.len) return Error.MismatchedLengths;
+                } else length = array.len;
+                array_ids[array_count] = input_id;
+                array_count += 1;
+            },
+            .f64_array => |array| {
+                if (array_count >= array_ids.len) return Error.UnsupportedSourceTask;
+                if (length) |expected| {
+                    if (expected != array.len) return Error.MismatchedLengths;
+                } else length = array.len;
+                array_ids[array_count] = input_id;
+                array_count += 1;
+            },
+            .f32_scalar => |scalar| {
+                if (scalar_f32_count == scalar_f32.len) return Error.UnsupportedSourceTask;
+                scalar_f32[scalar_f32_count] = scalar;
+                scalar_f32_count += 1;
+            },
+            .i64_scalar => |scalar| if (scalar_i64 == null) {
+                scalar_i64 = scalar;
+            } else return Error.UnsupportedSourceTask,
+            .u64_scalar => |scalar| if (scalar_u64 == null) {
+                scalar_u64 = scalar;
+            } else return Error.UnsupportedSourceTask,
+            .f64_scalar => |scalar| {
+                if (scalar_f64_count == scalar_f64.len) return Error.UnsupportedSourceTask;
+                scalar_f64[scalar_f64_count] = scalar;
+                scalar_f64_count += 1;
+            },
+            else => return Error.UnsupportedSourceTask,
+        }
+    }
+    const count = length orelse return Error.UnresolvedShape;
+    const output_scalar = containerScalar(output_buffer.type_expr) orelse return Error.UnsupportedType;
+    switch (output_scalar) {
+        .f32 => {
+            const output = try allocator.alloc(f32, count);
+            if (array_count == 1 and scalar_f32_count == 0) {
+                const first = try requireF32Array(values, array_ids[0]);
+                (library.lookup(Structured1F32Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, output.ptr, count);
+            } else if (array_count == 1 and scalar_f32_count == 1) {
+                const first = try requireF32Array(values, array_ids[0]);
+                (library.lookup(Structured1ScalarF32Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, scalar_f32[0], output.ptr, count);
+            } else if (array_count == 1 and scalar_f32_count == 2) {
+                const first = try requireF32Array(values, array_ids[0]);
+                (library.lookup(Structured1TwoScalarF32Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, scalar_f32[0], scalar_f32[1], output.ptr, count);
+            } else if (array_count == 2 and scalar_f32_count == 0) {
+                const first = try requireF32Array(values, array_ids[0]);
+                const second = try requireF32Array(values, array_ids[1]);
+                (library.lookup(Structured2F32Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, second.ptr, output.ptr, count);
+            } else if (array_count == 2 and scalar_f32_count == 1) {
+                const first = try requireF32Array(values, array_ids[0]);
+                const second = try requireF32Array(values, array_ids[1]);
+                (library.lookup(Structured2ScalarF32Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, second.ptr, scalar_f32[0], output.ptr, count);
+            } else return Error.UnsupportedSourceTask;
+            values[@intCast(output_id)] = .{ .f32_array = output };
+        },
+        .i32 => {
+            const output = try allocator.alloc(i32, count);
+            if (array_count == 1) {
+                const first = try requireI32Array(values, array_ids[0]);
+                (library.lookup(Structured1I32Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, output.ptr, count);
+            } else if (array_count == 2) {
+                const first = try requireI32Array(values, array_ids[0]);
+                const second = try requireI32Array(values, array_ids[1]);
+                (library.lookup(Structured2I32Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, second.ptr, output.ptr, count);
+            } else return Error.UnsupportedSourceTask;
+            values[@intCast(output_id)] = .{ .i32_array = output };
+        },
+        .u32 => {
+            const output = try allocator.alloc(u32, count);
+            if (array_count == 1) {
+                const first = try requireU32Array(values, array_ids[0]);
+                (library.lookup(Structured1U32Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, output.ptr, count);
+            } else if (array_count == 2) {
+                const first = try requireU32Array(values, array_ids[0]);
+                const second = try requireU32Array(values, array_ids[1]);
+                (library.lookup(Structured2U32Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, second.ptr, output.ptr, count);
+            } else return Error.UnsupportedSourceTask;
+            values[@intCast(output_id)] = .{ .u32_array = output };
+        },
+        .i64 => {
+            const output = try allocator.alloc(i64, count);
+            const first = try requireI64Array(values, array_ids[0]);
+            if (array_count == 1 and scalar_i64 == null)
+                (library.lookup(Structured1I64Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, output.ptr, count)
+            else if (array_count == 1 and scalar_i64 != null)
+                (library.lookup(Structured1ScalarI64Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, scalar_i64.?, output.ptr, count)
+            else if (array_count == 2 and scalar_i64 == null) {
+                const second = try requireI64Array(values, array_ids[1]);
+                (library.lookup(Structured2I64Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, second.ptr, output.ptr, count);
+            } else return Error.UnsupportedSourceTask;
+            values[@intCast(output_id)] = .{ .i64_array = output };
+        },
+        .u64 => {
+            const output = try allocator.alloc(u64, count);
+            const first = try requireU64Array(values, array_ids[0]);
+            if (array_count == 1 and scalar_u64 == null)
+                (library.lookup(Structured1U64Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, output.ptr, count)
+            else if (array_count == 1 and scalar_u64 != null)
+                (library.lookup(Structured1ScalarU64Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, scalar_u64.?, output.ptr, count)
+            else if (array_count == 2 and scalar_u64 == null) {
+                const second = try requireU64Array(values, array_ids[1]);
+                (library.lookup(Structured2U64Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, second.ptr, output.ptr, count);
+            } else return Error.UnsupportedSourceTask;
+            values[@intCast(output_id)] = .{ .u64_array = output };
+        },
+        .f64 => {
+            const output = try allocator.alloc(f64, count);
+            const first = try requireF64Array(values, array_ids[0]);
+            if (array_count == 1 and scalar_f64_count == 0)
+                (library.lookup(Structured1F64Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, output.ptr, count)
+            else if (array_count == 1 and scalar_f64_count == 1)
+                (library.lookup(Structured1ScalarF64Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, scalar_f64[0], output.ptr, count)
+            else if (array_count == 1 and scalar_f64_count == 2)
+                (library.lookup(Structured1TwoScalarF64Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, scalar_f64[0], scalar_f64[1], output.ptr, count)
+            else if (array_count == 2 and scalar_f64_count == 0) {
+                const second = try requireF64Array(values, array_ids[1]);
+                (library.lookup(Structured2F64Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, second.ptr, output.ptr, count);
+            } else if (array_count == 2 and scalar_f64_count == 1) {
+                const second = try requireF64Array(values, array_ids[1]);
+                (library.lookup(Structured2ScalarF64Fn, symbol) orelse return Error.MissingSymbol)(first.ptr, second.ptr, scalar_f64[0], output.ptr, count);
+            } else return Error.UnsupportedSourceTask;
+            values[@intCast(output_id)] = .{ .f64_array = output };
+        },
+        else => return Error.UnsupportedType,
+    }
+}
 
 /// Loads and executes AOT-compiled LLVM kernels while Graph IR retains control
 /// of task order and buffer ownership. Only the native function body is timed
@@ -164,6 +400,7 @@ fn executeOperation(
     values: []?Cpu.Value,
 ) Error!void {
     switch (operation.kind) {
+        .structured => return Error.UnsupportedSourceTask,
         .map, .fused_map => {
             const first = values[@intCast(operation.inputs[0])] orelse return Error.MissingValue;
             values[@intCast(operation.output)] = switch (first) {
@@ -329,6 +566,13 @@ fn requireF32Array(values: []?Cpu.Value, id: GraphIR.BufferId) Error![]const f32
     };
 }
 
+fn containerScalar(type_expression: Ast.TypeExpression) ?Ast.ScalarType {
+    return switch (type_expression) {
+        .scalar => |scalar| scalar,
+        .array, .matrix => |child| containerScalar(child.*),
+    };
+}
+
 fn requireI32Array(values: []?Cpu.Value, id: GraphIR.BufferId) Error![]const i32 {
     const value = values[@intCast(id)] orelse return Error.MissingValue;
     return switch (value) {
@@ -341,6 +585,30 @@ fn requireU32Array(values: []?Cpu.Value, id: GraphIR.BufferId) Error![]const u32
     const value = values[@intCast(id)] orelse return Error.MissingValue;
     return switch (value) {
         .u32_array => |array| array,
+        else => Error.UnsupportedType,
+    };
+}
+
+fn requireI64Array(values: []?Cpu.Value, id: GraphIR.BufferId) Error![]const i64 {
+    const value = values[@intCast(id)] orelse return Error.MissingValue;
+    return switch (value) {
+        .i64_array => |array| array,
+        else => Error.UnsupportedType,
+    };
+}
+
+fn requireU64Array(values: []?Cpu.Value, id: GraphIR.BufferId) Error![]const u64 {
+    const value = values[@intCast(id)] orelse return Error.MissingValue;
+    return switch (value) {
+        .u64_array => |array| array,
+        else => Error.UnsupportedType,
+    };
+}
+
+fn requireF64Array(values: []?Cpu.Value, id: GraphIR.BufferId) Error![]const f64 {
+    const value = values[@intCast(id)] orelse return Error.MissingValue;
+    return switch (value) {
+        .f64_array => |array| array,
         else => Error.UnsupportedType,
     };
 }
@@ -421,6 +689,69 @@ pub fn compare(reference: Cpu.Result, compiled: Cpu.Result, absolute_tolerance: 
                     max_absolute_error = 1;
                     max_relative_error = 1;
                 }
+            },
+            else => return Error.ResultTypeMismatch,
+        },
+        .i64_array => |expected| switch (compiled.value) {
+            .i64_array => |actual| {
+                if (expected.len != actual.len) return Error.MismatchedLengths;
+                passed = std.mem.eql(i64, expected, actual);
+                if (!passed) {
+                    max_absolute_error = 1;
+                    max_relative_error = 1;
+                }
+            },
+            else => return Error.ResultTypeMismatch,
+        },
+        .u64_array => |expected| switch (compiled.value) {
+            .u64_array => |actual| {
+                if (expected.len != actual.len) return Error.MismatchedLengths;
+                passed = std.mem.eql(u64, expected, actual);
+                if (!passed) {
+                    max_absolute_error = 1;
+                    max_relative_error = 1;
+                }
+            },
+            else => return Error.ResultTypeMismatch,
+        },
+        .i64_scalar => |expected| switch (compiled.value) {
+            .i64_scalar => |actual| {
+                passed = expected == actual;
+                if (!passed) {
+                    max_absolute_error = 1;
+                    max_relative_error = 1;
+                }
+            },
+            else => return Error.ResultTypeMismatch,
+        },
+        .u64_scalar => |expected| switch (compiled.value) {
+            .u64_scalar => |actual| {
+                passed = expected == actual;
+                if (!passed) {
+                    max_absolute_error = 1;
+                    max_relative_error = 1;
+                }
+            },
+            else => return Error.ResultTypeMismatch,
+        },
+        .f64_array => |expected| switch (compiled.value) {
+            .f64_array => |actual| {
+                if (expected.len != actual.len) return Error.MismatchedLengths;
+                for (expected, actual) |expected_value, actual_value| {
+                    const absolute_error: f32 = @floatCast(@abs(expected_value - actual_value));
+                    const relative_error: f32 = @floatCast(@as(f64, @floatCast(absolute_error)) / @max(@abs(expected_value), std.math.floatEps(f64)));
+                    max_absolute_error = @max(max_absolute_error, absolute_error);
+                    max_relative_error = @max(max_relative_error, relative_error);
+                    if (absolute_error > absolute_tolerance + relative_tolerance * @as(f32, @floatCast(@abs(expected_value)))) passed = false;
+                }
+            },
+            else => return Error.ResultTypeMismatch,
+        },
+        .f64_scalar => |expected| switch (compiled.value) {
+            .f64_scalar => |actual| {
+                max_absolute_error = @floatCast(@abs(expected - actual));
+                max_relative_error = @floatCast(@as(f64, @floatCast(max_absolute_error)) / @max(@abs(expected), std.math.floatEps(f64)));
+                passed = max_absolute_error <= absolute_tolerance + relative_tolerance * @as(f32, @floatCast(@abs(expected)));
             },
             else => return Error.ResultTypeMismatch,
         },

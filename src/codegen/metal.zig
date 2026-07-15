@@ -1,5 +1,6 @@
 const std = @import("std");
 const KernelIR = @import("../ir/kernel.zig");
+const Ast = @import("../ast/ast.zig");
 
 /// Emits Metal Shading Language from the same Kernel IR consumed by LLVM.
 /// Runtime compilation is used because Command Line Tools installations do not
@@ -10,8 +11,13 @@ pub fn render(program: KernelIR.Program, writer: *std.Io.Writer) !void {
         \\using namespace metal;
         \\
     );
+    for (program.functions) |function| {
+        try renderFunction(function, writer);
+        try writer.writeAll("\n");
+    }
     for (program.kernels) |kernel| {
         switch (kernel.kind) {
+            .structured => try renderStructured(kernel, writer),
             .map => try renderMap(kernel, writer),
             .reduce => try renderReduction(kernel, writer),
             .matmul => try renderMatmul(kernel, writer),
@@ -20,6 +26,247 @@ pub fn render(program: KernelIR.Program, writer: *std.Io.Writer) !void {
         }
         try writer.writeAll("\n");
     }
+}
+
+fn renderFunction(function: Ast.FunctionDeclaration, writer: *std.Io.Writer) !void {
+    const return_scalar = switch (function.return_type) {
+        .scalar => |scalar| scalar,
+        else => return error.InvalidMetalKernel,
+    };
+    try writer.print("inline {s} {s}(", .{ try metalScalarName(return_scalar), function.name });
+    for (function.params, 0..) |parameter, index| {
+        if (index != 0) try writer.writeAll(", ");
+        const scalar = switch (parameter.type_expr) {
+            .scalar => |scalar| scalar,
+            else => return error.InvalidMetalKernel,
+        };
+        try writer.print("{s} {s}", .{ try metalScalarName(scalar), parameter.name });
+    }
+    try writer.writeAll(") {\n");
+    try renderBlock(null, "", function.body, 1, writer);
+    try writer.writeAll("}\n");
+}
+
+/// Maps one top-level parallel loop to Metal's one-thread-per-index execution
+/// model. Nested ordinary loops remain serial within each GPU thread.
+fn renderStructured(kernel: KernelIR.Kernel, writer: *std.Io.Writer) !void {
+    const body = kernel.structured_body orelse return error.InvalidMetalKernel;
+    if (body.statements.len != 1) return error.InvalidMetalKernel;
+    const parallel_loop = switch (body.statements[0].*) {
+        .loop => |loop| if (loop.parallel) loop else return error.InvalidMetalKernel,
+        else => return error.InvalidMetalKernel,
+    };
+    if (!isZeroLiteral(parallel_loop.start.*)) return error.InvalidMetalKernel;
+    const dimensions = try collectDimensions(kernel);
+    try writer.print("kernel void {s}(\n", .{kernel.name});
+    for (kernel.inputs, 0..) |input, index| {
+        const type_name = try metalScalarName(input.type.scalar);
+        if (input.type.isContainer())
+            try writer.print("    device const {s}* {s} [[buffer({d})]],\n", .{ type_name, input.name, index })
+        else
+            try writer.print("    constant {s}& {s} [[buffer({d})]],\n", .{ type_name, input.name, index });
+    }
+    const output_type = try metalScalarName(kernel.output.type.scalar);
+    try writer.print("    device {s}* {s} [[buffer({d})]],\n", .{ output_type, kernel.output.name, kernel.inputs.len });
+    for (dimensions.items[0..dimensions.len], 0..) |dimension, index|
+        try writer.print("    constant ulong& {s} [[buffer({d})]],\n", .{ dimension, kernel.inputs.len + 1 + index });
+    try writer.writeAll("    uint thread_index [[thread_position_in_grid]]) {\n");
+    try writer.print("    const ulong {s} = ulong(thread_index);\n", .{parallel_loop.index.name});
+    try writer.writeAll("    if (");
+    try renderExpression(kernel, parallel_loop.index.name, parallel_loop.end.*, writer);
+    try writer.print(" <= {s}) return;\n", .{parallel_loop.index.name});
+    try renderBlock(kernel, parallel_loop.index.name, parallel_loop.body, 1, writer);
+    try writer.writeAll("}\n");
+}
+
+fn renderBlock(kernel: ?KernelIR.Kernel, parallel_index: []const u8, block: Ast.Block, indentation: usize, writer: *std.Io.Writer) anyerror!void {
+    for (block.statements) |statement| try renderStatement(kernel, parallel_index, statement.*, indentation, writer);
+}
+
+fn renderStatement(kernel: ?KernelIR.Kernel, parallel_index: []const u8, statement: Ast.Statement, indentation: usize, writer: *std.Io.Writer) anyerror!void {
+    switch (statement) {
+        .variable => |variable| {
+            try indent(indentation, writer);
+            if (variable.declared_type) |declared| {
+                const scalar = switch (declared) {
+                    .scalar => |scalar| scalar,
+                    else => return error.InvalidMetalKernel,
+                };
+                try writer.print("{s} {s} = ", .{ try metalScalarName(scalar), variable.name.name });
+            } else try writer.print("auto {s} = ", .{variable.name.name});
+            try renderExpression(kernel, parallel_index, variable.initializer.*, writer);
+            try writer.writeAll(";\n");
+        },
+        .assignment => |assignment| {
+            try indent(indentation, writer);
+            try renderExpression(kernel, parallel_index, assignment.target.*, writer);
+            try writer.writeAll(" = ");
+            try renderExpression(kernel, parallel_index, assignment.value.*, writer);
+            try writer.writeAll(";\n");
+        },
+        .conditional => |conditional| {
+            try indent(indentation, writer);
+            try writer.writeAll("if (");
+            try renderExpression(kernel, parallel_index, conditional.condition.*, writer);
+            try writer.writeAll(") {\n");
+            try renderBlock(kernel, parallel_index, conditional.then_block, indentation + 1, writer);
+            try indent(indentation, writer);
+            if (conditional.else_block) |else_block| {
+                try writer.writeAll("} else {\n");
+                try renderBlock(kernel, parallel_index, else_block, indentation + 1, writer);
+                try indent(indentation, writer);
+            }
+            try writer.writeAll("}\n");
+        },
+        .loop => |loop| {
+            if (loop.parallel) return error.InvalidMetalKernel;
+            try indent(indentation, writer);
+            try writer.print("for (ulong {s} = ", .{loop.index.name});
+            try renderExpression(kernel, parallel_index, loop.start.*, writer);
+            try writer.print("; {s} < ", .{loop.index.name});
+            try renderExpression(kernel, parallel_index, loop.end.*, writer);
+            try writer.print("; ++{s}) {{\n", .{loop.index.name});
+            try renderBlock(kernel, parallel_index, loop.body, indentation + 1, writer);
+            try indent(indentation, writer);
+            try writer.writeAll("}\n");
+        },
+        .return_value => |expression| {
+            try indent(indentation, writer);
+            try writer.writeAll("return");
+            if (expression) |value| {
+                try writer.writeAll(" ");
+                try renderExpression(kernel, parallel_index, value.*, writer);
+            }
+            try writer.writeAll(";\n");
+        },
+        .expression => |expression| {
+            try indent(indentation, writer);
+            try renderExpression(kernel, parallel_index, expression.*, writer);
+            try writer.writeAll(";\n");
+        },
+    }
+}
+
+fn renderExpression(kernel: ?KernelIR.Kernel, parallel_index: []const u8, expression: Ast.Expression, writer: *std.Io.Writer) anyerror!void {
+    switch (expression) {
+        .integer => |literal| try writer.writeAll(literal.value),
+        .floating => |literal| try writer.print("{s}f", .{literal.value}),
+        .boolean => |literal| try writer.writeAll(if (literal.value) "true" else "false"),
+        .name => |name| try writer.writeAll(name.name),
+        .index => |index| {
+            const base_name = switch (index.base.*) {
+                .name => |name| name.name,
+                else => return error.InvalidMetalKernel,
+            };
+            try writer.print("{s}[", .{base_name});
+            if (index.indices.len == 1) {
+                try renderExpression(kernel, parallel_index, index.indices[0].*, writer);
+            } else if (index.indices.len == 2) {
+                const parameter = findParameter(kernel orelse return error.InvalidMetalKernel, base_name) orelse return error.InvalidMetalKernel;
+                const shape = switch (parameter.shape) {
+                    .matrix => |shape| shape,
+                    else => return error.InvalidMetalKernel,
+                };
+                try renderExpression(kernel, parallel_index, index.indices[0].*, writer);
+                try writer.writeAll(" * ");
+                try renderDimension(shape.columns, writer);
+                try writer.writeAll(" + ");
+                try renderExpression(kernel, parallel_index, index.indices[1].*, writer);
+            } else return error.InvalidMetalKernel;
+            try writer.writeAll("]");
+        },
+        .unary => |unary| {
+            try writer.writeAll(if (unary.operator == .negate) "(-" else "(!");
+            try renderExpression(kernel, parallel_index, unary.operand.*, writer);
+            try writer.writeAll(")");
+        },
+        .binary => |binary| {
+            try writer.writeAll("(");
+            try renderExpression(kernel, parallel_index, binary.left.*, writer);
+            try writer.print(" {s} ", .{metalBinaryOperator(binary.operator)});
+            try renderExpression(kernel, parallel_index, binary.right.*, writer);
+            try writer.writeAll(")");
+        },
+        .call => |call| {
+            try writer.print("{s}(", .{call.callee.name});
+            for (call.arguments, 0..) |argument, index| {
+                if (index != 0) try writer.writeAll(", ");
+                try renderExpression(kernel, parallel_index, argument.*, writer);
+            }
+            try writer.writeAll(")");
+        },
+    }
+}
+
+fn findParameter(kernel: KernelIR.Kernel, name: []const u8) ?KernelIR.Parameter {
+    for (kernel.inputs) |input| if (std.mem.eql(u8, input.name, name)) return input;
+    if (std.mem.eql(u8, kernel.output.name, name)) return kernel.output;
+    return null;
+}
+
+fn renderDimension(dimension: Ast.Dimension, writer: *std.Io.Writer) !void {
+    switch (dimension) {
+        .constant => |value| try writer.print("{d}", .{value}),
+        .symbolic => |name| try writer.writeAll(name),
+    }
+}
+
+fn metalBinaryOperator(operator: Ast.BinaryOperator) []const u8 {
+    return switch (operator) {
+        .add => "+",
+        .subtract => "-",
+        .multiply => "*",
+        .divide => "/",
+        .remainder => "%",
+        .equal => "==",
+        .not_equal => "!=",
+        .less => "<",
+        .less_equal => "<=",
+        .greater => ">",
+        .greater_equal => ">=",
+    };
+}
+
+fn isZeroLiteral(expression: Ast.Expression) bool {
+    return switch (expression) {
+        .integer => |literal| std.mem.eql(u8, literal.value, "0"),
+        else => false,
+    };
+}
+
+fn indent(level: usize, writer: *std.Io.Writer) !void {
+    for (0..level) |_| try writer.writeAll("    ");
+}
+
+const DimensionSet = struct { items: [8][]const u8 = undefined, len: usize = 0 };
+
+fn collectDimensions(kernel: KernelIR.Kernel) !DimensionSet {
+    var dimensions = DimensionSet{};
+    for (kernel.inputs) |input| try appendShapeDimensions(&dimensions, input.shape);
+    try appendShapeDimensions(&dimensions, kernel.output.shape);
+    return dimensions;
+}
+
+fn appendShapeDimensions(dimensions: *DimensionSet, shape: Ast.Shape) !void {
+    switch (shape) {
+        .array => |dimension| try appendDimension(dimensions, dimension),
+        .matrix => |matrix| {
+            try appendDimension(dimensions, matrix.rows);
+            try appendDimension(dimensions, matrix.columns);
+        },
+        else => {},
+    }
+}
+
+fn appendDimension(dimensions: *DimensionSet, dimension: Ast.Dimension) !void {
+    const name = switch (dimension) {
+        .symbolic => |name| name,
+        .constant => return,
+    };
+    for (dimensions.items[0..dimensions.len]) |existing| if (std.mem.eql(u8, existing, name)) return;
+    if (dimensions.len == dimensions.items.len) return error.InvalidMetalKernel;
+    dimensions.items[dimensions.len] = name;
+    dimensions.len += 1;
 }
 
 fn renderMap(kernel: KernelIR.Kernel, writer: *std.Io.Writer) !void {
@@ -253,6 +500,33 @@ test "Metal backend emits vector addition MSL" {
     try testing.expect(std.mem.indexOf(u8, output.written(), "kernel void vec_add") != null);
     try testing.expect(std.mem.indexOf(u8, output.written(), "a[index] + b[index]") != null);
     try testing.expect(std.mem.indexOf(u8, output.written(), "thread_position_in_grid") != null);
+}
+
+test "Metal backend maps a structured parallel SAXPY loop to GPU threads" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const Lexer = @import("../lexer/lexer.zig").Lexer;
+    const Parser = @import("../parser/parser.zig").Parser;
+    const GraphIR = @import("../ir/tir.zig");
+    const source =
+        "task saxpy(x: array<f32>[n], y: array<f32>[n], scale: f32) -> output: array<f32>[n] { " ++
+        "parallel for i in 0..n { let scaled: f32 = scale * x[i]; " ++
+        "if scaled > 0.0 { output[i] = scaled + y[i]; } else { output[i] = y[i]; } } }";
+    const lexer = try Lexer.init(allocator, source);
+    const parser = try Parser.init(allocator, lexer);
+    const ast_program = try parser.parse();
+    var graph_builder = GraphIR.Builder.init(allocator);
+    const graph = try graph_builder.lowerProgram(ast_program);
+    const program = try KernelIR.lower(allocator, graph);
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    try render(program, &output.writer);
+    const source_text = output.written();
+    try testing.expect(std.mem.indexOf(u8, source_text, "constant float& scale [[buffer(2)]]") != null);
+    try testing.expect(std.mem.indexOf(u8, source_text, "uint thread_index [[thread_position_in_grid]]") != null);
+    try testing.expect(std.mem.indexOf(u8, source_text, "if (n <= i) return") != null);
+    try testing.expect(std.mem.indexOf(u8, source_text, "output[i] = (scaled + y[i])") != null);
 }
 
 test "Metal backend emits a barrier-safe parallel sum reduction" {

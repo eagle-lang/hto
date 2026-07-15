@@ -90,6 +90,7 @@ pub fn estimateCosts(
     for (graph.tasks, costs) |task, *cost| {
         var operations: u64 = 0;
         for (task.operations) |operation| operations +|= operationWorkUnits(operation, element_count);
+        if (task.structured_body) |body| operations +|= structuredWorkUnits(body, element_count);
         const task_elements = taskElementCount(graph, task, element_count);
         var bytes: u64 = 0;
         for (task.inputs) |buffer_id| bytes +|= if (bufferByIdSafe(graph, buffer_id)) |buffer|
@@ -104,7 +105,7 @@ pub fn estimateCosts(
             .task_id = task.id,
             .element_count = task_elements,
             .cpu_ns = estimateNanoseconds(@as(f64, @floatFromInt(operations)) * model.cpu_ns_per_operation),
-            .gpu_ns = if (task.operations.len == 0) 0 else estimateNanoseconds(
+            .gpu_ns = if (task.operations.len == 0 and task.structured_body == null) 0 else estimateNanoseconds(
                 model.gpu_launch_ns + @as(f64, @floatFromInt(operations)) * model.gpu_ns_per_operation,
             ),
             .transition_ns = estimateNanoseconds(
@@ -113,6 +114,65 @@ pub fn estimateCosts(
         };
     }
     return costs;
+}
+
+/// Estimates target-independent work from the programmable AST. The model is
+/// intentionally transparent: arithmetic, comparisons, indexed memory access,
+/// and assignments each contribute one unit; a top-level parallel loop scales
+/// its body by the runtime element count. Empirical calibration may replace
+/// these analytical coefficients without changing HEFT/CPOP semantics.
+fn structuredWorkUnits(block: Ast.Block, element_count: u64) u64 {
+    var units: u64 = 0;
+    for (block.statements) |statement| units +|= structuredStatementWork(statement.*, element_count);
+    return @max(units, 1);
+}
+
+fn structuredStatementWork(statement: Ast.Statement, element_count: u64) u64 {
+    return switch (statement) {
+        .variable => |variable| 1 +| structuredExpressionWork(variable.initializer.*),
+        .assignment => |assignment| 1 +| structuredExpressionWork(assignment.target.*) +| structuredExpressionWork(assignment.value.*),
+        .conditional => |conditional| structuredExpressionWork(conditional.condition.*) +|
+            @max(structuredWorkUnits(conditional.then_block, 1), if (conditional.else_block) |body| structuredWorkUnits(body, 1) else 0),
+        .loop => |loop| loop_work: {
+            const iterations = if (loop.parallel)
+                element_count
+            else
+                constantLoopIterations(loop.start.*, loop.end.*) orelse element_count;
+            break :loop_work structuredWorkUnits(loop.body, 1) *| iterations;
+        },
+        .return_value => |expression| if (expression) |value| 1 +| structuredExpressionWork(value.*) else 1,
+        .expression => |expression| structuredExpressionWork(expression.*),
+    };
+}
+
+fn structuredExpressionWork(expression: Ast.Expression) u64 {
+    return switch (expression) {
+        .integer, .floating, .boolean, .name => 0,
+        .index => |index| work: {
+            var units: u64 = 1;
+            for (index.indices) |item| units +|= structuredExpressionWork(item.*);
+            break :work units;
+        },
+        .unary => |unary| 1 +| structuredExpressionWork(unary.operand.*),
+        .binary => |binary| 1 +| structuredExpressionWork(binary.left.*) +| structuredExpressionWork(binary.right.*),
+        .call => |call| work: {
+            var units: u64 = 1;
+            for (call.arguments) |argument| units +|= structuredExpressionWork(argument.*);
+            break :work units;
+        },
+    };
+}
+
+fn constantLoopIterations(start: Ast.Expression, end: Ast.Expression) ?u64 {
+    const first = switch (start) {
+        .integer => |literal| std.fmt.parseInt(u64, literal.value, 10) catch return null,
+        else => return null,
+    };
+    const last = switch (end) {
+        .integer => |literal| std.fmt.parseInt(u64, literal.value, 10) catch return null,
+        else => return null,
+    };
+    return if (last >= first) last - first else 0;
 }
 
 fn taskElementCount(graph: GraphIR.ProgramIR, task: GraphIR.TaskIR, fallback: u64) u64 {
@@ -252,7 +312,7 @@ pub fn schedule(
         const task = graph.taskById(task_id);
         const cost = findCost(costs, task_id) orelse return error.MissingTaskCost;
         const is_final = task_index + 1 == pipeline.tasks.len;
-        const device = chooseDevice(task.placement, policy, cost, previous_device, is_final, options);
+        const device = chooseDevice(task, policy, cost, previous_device, is_final, options);
         const transition = if (previous_device) |previous|
             if (previous != device) transitionCost(cost, previous, device) else 0
         else if (device == .gpu)
@@ -296,7 +356,7 @@ pub fn schedule(
 }
 
 fn chooseDevice(
-    placement: Ast.Placement,
+    task: GraphIR.TaskIR,
     policy: Policy,
     cost: TaskCost,
     previous_device: ?Device,
@@ -304,16 +364,16 @@ fn chooseDevice(
     options: Options,
 ) Device {
     if (policy == .cpu_only) return .cpu;
-    if (policy == .gpu_only) return if (options.gpu_available) .gpu else .cpu;
+    if (policy == .gpu_only) return if (options.gpu_available and task.gpu_legal) .gpu else .cpu;
 
-    switch (placement) {
+    switch (task.placement) {
         .explicit => |device| switch (device) {
             .cpu => return .cpu,
-            .gpu => return if (options.gpu_available) .gpu else .cpu,
+            .gpu => return if (options.gpu_available and task.gpu_legal) .gpu else .cpu,
         },
         .automatic => {},
     }
-    if (!options.gpu_available) return .cpu;
+    if (!options.gpu_available or !task.gpu_legal) return .cpu;
 
     return switch (policy) {
         .threshold => thresholdDevice(cost, previous_device, is_final, options.gpu_threshold_elements),
@@ -470,8 +530,8 @@ fn scheduleRankedDag(
 }
 
 fn averageExecutionCost(cost: TaskCost, task: GraphIR.TaskIR, options: Options) u64 {
-    const cpu_legal = placementAllows(task.placement, .cpu, options);
-    const gpu_legal = placementAllows(task.placement, .gpu, options);
+    const cpu_legal = placementAllows(task, .cpu, options);
+    const gpu_legal = placementAllows(task, .gpu, options);
     if (!gpu_legal) return cost.cpu_ns;
     if (!cpu_legal) return cost.gpu_ns;
     return cost.cpu_ns / 2 + cost.gpu_ns / 2 + (cost.cpu_ns % 2 + cost.gpu_ns % 2) / 2;
@@ -555,8 +615,8 @@ fn chooseCriticalPathDevice(graph: GraphIR.ProgramIR, pipeline: GraphIR.Pipeline
     for (pipeline.tasks) |task_id| if (critical[@intCast(task_id)]) {
         const task = graph.taskById(task_id);
         const cost = findCost(costs, task_id) orelse return .cpu;
-        cpu_legal = cpu_legal and placementAllows(task.placement, .cpu, options);
-        gpu_legal = gpu_legal and placementAllows(task.placement, .gpu, options);
+        cpu_legal = cpu_legal and placementAllows(task, .cpu, options);
+        gpu_legal = gpu_legal and placementAllows(task, .gpu, options);
         cpu_total +|= cost.cpu_ns;
         gpu_total +|= cost.gpu_ns;
     };
@@ -569,7 +629,7 @@ fn bestCandidate(pipeline: GraphIR.PipelineIR, task: GraphIR.TaskIR, cost: TaskC
     var best: ?Candidate = null;
     for ([_]Device{ .cpu, .gpu }) |device| {
         if (forced != null and forced.? != device) continue;
-        if (!placementAllows(task.placement, device, options)) continue;
+        if (!placementAllows(task, device, options)) continue;
         var ready: u64 = 0;
         var transition: u64 = 0;
         for (pipeline.dependencies) |edge| if (edge.successor == task.id) {
@@ -598,9 +658,9 @@ fn bestCandidate(pipeline: GraphIR.PipelineIR, task: GraphIR.TaskIR, cost: TaskC
     return best orelse error.NoLegalDevice;
 }
 
-fn placementAllows(placement: Ast.Placement, device: Device, options: Options) bool {
-    if (device == .gpu and !options.gpu_available) return false;
-    return switch (placement) {
+fn placementAllows(task: GraphIR.TaskIR, device: Device, options: Options) bool {
+    if (device == .gpu and (!options.gpu_available or !task.gpu_legal)) return false;
+    return switch (task.placement) {
         .automatic => true,
         .explicit => |requested| switch (requested) {
             .cpu => device == .cpu,
@@ -950,4 +1010,64 @@ test "analytical costs use resolved rectangular shapes for elements and bytes" {
     });
     try testing.expectEqual(@as(u64, 8), costs[0].element_count);
     try testing.expectEqual(@as(u64, (6 + 12 + 8) * 4), costs[0].transition_ns);
+}
+
+test "all scheduling policies cost and place structured kernels" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const Lexer = @import("../lexer/lexer.zig").Lexer;
+    const Parser = @import("../parser/parser.zig").Parser;
+    const source =
+        "task saxpy(x: array<f32>[n], y: array<f32>[n], scale: f32) -> output: array<f32>[n] { " ++
+        "parallel for i in 0..n { let scaled: f32 = scale * x[i]; " ++
+        "if scaled > 0.0 { output[i] = scaled + y[i]; } else { output[i] = y[i]; } } } " ++
+        "task save(value: array<f32>[n]) {} pipeline p { saxpy -> save }";
+    const lexer = try Lexer.init(allocator, source);
+    const parser = try Parser.init(allocator, lexer);
+    const program = try parser.parse();
+    var builder = GraphIR.Builder.init(allocator);
+    const graph = try builder.lowerProgram(program);
+    const costs = try estimateCosts(allocator, graph, 3, .{});
+    try testing.expectEqual(@as(u64, 24), costs[0].cpu_ns);
+    try testing.expect(costs[0].gpu_ns >= 20_000);
+
+    const policies = [_]Policy{ .cpu_only, .gpu_only, .threshold, .cost_based, .guarded_cost, .locality_aware, .heft, .cpop };
+    for (policies) |policy| {
+        const plan = try schedule(allocator, graph, graph.pipelines[0], policy, costs, .{});
+        try testing.expectEqual(graph.pipelines[0].tasks.len, plan.assignments.len);
+        try testing.expectEqual(@as(u64, 3), plan.assignments[0].element_count);
+        if (policy == .heft) try testing.expect(plan.assignments[0].priority_rank_ns != null);
+        if (policy == .cpop) try testing.expect(plan.assignments[0].critical_path);
+    }
+}
+
+test "every automatic policy falls back to CPU for Metal-illegal wide kernels" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const Lexer = @import("../lexer/lexer.zig").Lexer;
+    const Parser = @import("../parser/parser.zig").Parser;
+    const lexer = try Lexer.init(
+        allocator,
+        "task measure(input: array<f64>[n], offset: f64) -> output: array<f64>[n] @auto { parallel for i in 0..n { output[i] = input[i] + offset; } } " ++
+            "task save(value: array<f64>[n]) {} pipeline p { measure -> save }",
+    );
+    const parser = try Parser.init(allocator, lexer);
+    const program = try parser.parse();
+    var builder = GraphIR.Builder.init(allocator);
+    const graph = try builder.lowerProgram(program);
+    try testing.expect(!graph.tasks[0].gpu_legal);
+
+    const costs = try estimateCosts(allocator, graph, 1_000_000, .{
+        .cpu_ns_per_operation = 100,
+        .gpu_ns_per_operation = 1,
+        .gpu_launch_ns = 0,
+        .transition_fixed_ns = 0,
+    });
+    const policies = [_]Policy{ .gpu_only, .threshold, .cost_based, .guarded_cost, .locality_aware, .heft, .cpop };
+    for (policies) |policy| {
+        const plan = try schedule(allocator, graph, graph.pipelines[0], policy, costs, .{ .gpu_available = true });
+        try testing.expectEqual(Device.cpu, plan.assignments[0].device);
+    }
 }
