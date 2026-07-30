@@ -244,7 +244,7 @@ pub fn runShapes(
         const bindings = [_]ShapeBindings.Binding{
             .{ .name = "m", .value = shape.m }, .{ .name = "k", .value = shape.k }, .{ .name = "n", .value = shape.n },
         };
-        try ShapeBindings.bindProgram(&graph, &bindings);
+        try ShapeBindings.bindProgram(allocator, &graph, &bindings);
         for (graph.tasks) |task| for (task.operations) |operation| {
             if (operation.kind != .matmul) return error.ShapeCalibrationRequiresMatmul;
             try measureMatrixShape(allocator, io, graph, task, operation, shape, options, &llvm_session, &metal_session, &rng, &rows);

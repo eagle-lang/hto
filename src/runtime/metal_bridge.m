@@ -281,10 +281,13 @@ void *hto_metal_submit_buffers(
             return NULL;
         }
         [encoder setComputePipelineState:pipeline];
-        const NSUInteger input_bytes = length * sizeof(float);
         for (size_t i = 0; i < input_count; ++i) {
             id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)opaque_inputs[i];
-            if (buffer == nil || (buffer.length != sizeof(float) && input_bytes > buffer.length)) {
+            // The Zig runtime validates each buffer against its declared HTO
+            // shape. Structured kernels may legally consume inputs whose
+            // lengths differ from the output dispatch domain (for example
+            // A^T(Ax)), so the bridge must not reimpose map-only equality.
+            if (buffer == nil) {
                 set_error(error_message, @"invalid Metal input buffer");
                 [encoder endEncoding];
                 return NULL;
@@ -436,10 +439,9 @@ int hto_metal_run_buffers(
             return 3;
         }
         [encoder setComputePipelineState:pipeline];
-        const NSUInteger input_bytes = length * sizeof(float);
         for (size_t i = 0; i < input_count; ++i) {
             id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)opaque_inputs[i];
-            if (buffer == nil || (buffer.length != sizeof(float) && input_bytes > buffer.length)) {
+            if (buffer == nil) {
                 set_error(error_message, @"invalid Metal input buffer");
                 [encoder endEncoding];
                 return 4;

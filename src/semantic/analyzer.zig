@@ -656,7 +656,11 @@ fn blockDefinitelyWrites(block: Ast.Block, output: []const u8) bool {
         .conditional => |conditional| if (conditional.else_block) |alternative| {
             if (blockDefinitelyWrites(conditional.then_block, output) and blockDefinitelyWrites(alternative, output)) return true;
         },
-        .loop => |loop| if (loop.parallel and blockDefinitelyWrites(loop.body, output)) return true,
+        // A loop nested inside the required top-level parallel loop commonly
+        // covers the second dimension of a matrix. If its body definitely
+        // writes the output on every conditional path, propagate that fact to
+        // the enclosing loop instead of rejecting valid matrix kernels.
+        .loop => |loop| if (blockDefinitelyWrites(loop.body, output)) return true,
         else => {},
     };
     return false;
@@ -778,6 +782,19 @@ test "semantic analysis accepts a race-free structured parallel kernel" {
         allocator,
         "task saxpy(x: array<f32>[n], y: array<f32>[n], a: f32) -> output: array<f32>[n] @auto { " ++
             "parallel for i in 0..n { let scaled: f32 = a * x[i]; if scaled > 0.0 { output[i] = scaled + y[i]; } else { output[i] = y[i]; } } }",
+        &reporter,
+    );
+    try testing.expect(valid);
+}
+
+test "semantic analysis recognizes definite matrix writes in nested loops" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var reporter = try diagnostics.Reporter.init(arena.allocator());
+    const valid = try analyzeSource(
+        arena.allocator(),
+        "task copy(x: matrix<f32>[m,n]) -> out: matrix<f32>[m,n] @auto { " ++
+            "parallel for i in 0..m { for j in 0..n { if x[i,j] > 0.0 { out[i,j] = x[i,j]; } else { out[i,j] = 0.0; } } } }",
         &reporter,
     );
     try testing.expect(valid);

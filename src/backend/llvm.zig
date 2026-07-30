@@ -221,7 +221,8 @@ pub const Backend = struct {
         const dimensions = try collectKernelDimensions(self.allocator, kernel);
         const pointer_type = llvm.LLVMPointerTypeInContext(self.context, 0);
         const i64_type = llvm.LLVMInt64TypeInContext(self.context);
-        const parameter_count = kernel.inputs.len + 1 + dimensions.len;
+        const dimension_parameter_count = @max(dimensions.len, 1);
+        const parameter_count = kernel.inputs.len + 1 + dimension_parameter_count;
         const parameter_types = try self.allocator.alloc(llvm.LLVMTypeRef, parameter_count);
         for (kernel.inputs, 0..) |input, index| {
             parameter_types[index] = if (input.type.isContainer()) pointer_type else self.llvmScalarType(input.type.scalar);
@@ -258,6 +259,10 @@ pub const Backend = struct {
             const value = llvm.LLVMGetParam(function, @intCast(kernel.inputs.len + 1 + index));
             llvm.LLVMSetValueName2(value, name.ptr, name.len);
             try emitter.symbols.put(name, .{ .value = .{ .value = value, .scalar = .u64 } });
+        }
+        if (dimensions.len == 0) {
+            const value = llvm.LLVMGetParam(function, @intCast(kernel.inputs.len + 1));
+            llvm.LLVMSetValueName2(value, "element_count", "element_count".len);
         }
         try emitter.emitBlock(body);
         if (llvm.LLVMGetBasicBlockTerminator(llvm.LLVMGetInsertBlock(builder)) == null)

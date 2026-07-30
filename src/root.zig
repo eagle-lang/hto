@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const Lexer = @import("./lexer/lexer.zig").Lexer;
+const TokenPrinter = @import("./tokens/printer.zig");
 const Parser = @import("./parser/parser.zig").Parser;
 const AstPrinter = @import("./ast/printer.zig");
 const GraphIR = @import("./ir/tir.zig");
@@ -35,6 +36,7 @@ const log = std.log.scoped(.root);
 // ensure their unit tests are discovered by `zig build test`.
 pub const diagnostics = @import("./diagnostics.zig");
 pub const tokens = @import("./tokens/tokens.zig");
+pub const token_printer = @import("./tokens/printer.zig");
 pub const lexer = @import("./lexer/lexer.zig");
 pub const ast = @import("./ast/ast.zig");
 pub const ast_printer = @import("./ast/printer.zig");
@@ -105,6 +107,9 @@ pub fn Run(init: std.process.Init) !void {
 
     const path = switch (invocation) {
         .check => |value| value,
+        .lexer => |value| value,
+        .parser => |value| value,
+        .ir => |value| value,
         .inspect => |value| value,
         .inspect_ast => |value| value,
         .emit_llvm => |value| value,
@@ -128,10 +133,23 @@ pub fn Run(init: std.process.Init) !void {
     };
     const source = try readFile(init.io, allocator, path);
 
-    // create the lexer.
+    if (invocation == .lexer) {
+        const scanner = try Lexer.init(allocator, source);
+        const token_stream = try scanner.scan();
+        try TokenPrinter.render(token_stream.items, &stdout.interface);
+        try stdout.flush();
+        return;
+    }
+
     const scanner = try Lexer.init(allocator, source);
     const syntax_parser = try Parser.init(allocator, scanner);
     const program = try syntax_parser.parse();
+
+    if (invocation == .parser or invocation == .inspect_ast) {
+        try AstPrinter.render(program, &stdout.interface);
+        try stdout.flush();
+        return;
+    }
 
     var reporter = try diagnostics.Reporter.init(allocator);
     var analyzer = Analyzer.init(allocator, &reporter);
@@ -147,8 +165,8 @@ pub fn Run(init: std.process.Init) !void {
         .check => try stdout.interface.print("checked {s}: {d} task(s), {d} buffer(s), {d} pipeline(s)\n", .{
             path, graph.tasks.len, graph.buffers.len, graph.pipelines.len,
         }),
-        .inspect => try GraphPrinter.render(graph, &stdout.interface),
-        .inspect_ast => try AstPrinter.render(program, &stdout.interface),
+        .ir, .inspect => try GraphPrinter.render(graph, &stdout.interface),
+        .lexer, .parser, .inspect_ast => unreachable,
         .emit_llvm => {
             const kernels = try KernelIR.lower(allocator, graph);
             var backend = try LlvmBackend.init(allocator, path);
@@ -184,7 +202,7 @@ pub fn Run(init: std.process.Init) !void {
         },
         .run => |run| {
             const prepared = try ShapeBindings.prepareArguments(allocator, run.inputs);
-            try ShapeBindings.bindProgram(&graph, prepared.bindings);
+            try ShapeBindings.bindProgram(allocator, &graph, prepared.bindings);
             const inputs = try allocator.alloc(Cpu.Input, prepared.values.len);
             for (prepared.values, inputs) |assignment, *input| input.* = try Cpu.parseInputForGraph(allocator, graph, assignment);
             var interpreter = Cpu.Interpreter.init(allocator);
@@ -193,7 +211,7 @@ pub fn Run(init: std.process.Init) !void {
         },
         .run_llvm => |run| {
             const prepared = try ShapeBindings.prepareArguments(allocator, run.inputs);
-            try ShapeBindings.bindProgram(&graph, prepared.bindings);
+            try ShapeBindings.bindProgram(allocator, &graph, prepared.bindings);
             const inputs = try allocator.alloc(Cpu.Input, prepared.values.len);
             for (prepared.values, inputs) |assignment, *input| input.* = try Cpu.parseInputForGraph(allocator, graph, assignment);
 
@@ -235,7 +253,7 @@ pub fn Run(init: std.process.Init) !void {
         },
         .run_metal => |run| {
             const prepared = try ShapeBindings.prepareArguments(allocator, run.inputs);
-            try ShapeBindings.bindProgram(&graph, prepared.bindings);
+            try ShapeBindings.bindProgram(allocator, &graph, prepared.bindings);
             const inputs = try allocator.alloc(Cpu.Input, prepared.values.len);
             for (prepared.values, inputs) |assignment, *input| input.* = try Cpu.parseInputForGraph(allocator, graph, assignment);
 
@@ -280,7 +298,7 @@ pub fn Run(init: std.process.Init) !void {
         .run_async => |run| {
             if (!MetalRuntime.available()) return error.MetalUnavailable;
             const parsed_arguments = try Benchmark.parseArguments(allocator, run.inputs);
-            try ShapeBindings.bindProgram(&graph, parsed_arguments.options.dimension_bindings);
+            try ShapeBindings.bindProgram(allocator, &graph, parsed_arguments.options.dimension_bindings);
             const inputs = try Benchmark.prepareInputs(allocator, graph, parsed_arguments);
             const generated_run = parsed_arguments.options.generated_input_size != null;
 
@@ -387,7 +405,7 @@ pub fn Run(init: std.process.Init) !void {
         .benchmark_async => |benchmark_invocation| {
             if (!MetalRuntime.available()) return error.MetalUnavailable;
             const parsed = try Benchmark.parseArguments(allocator, benchmark_invocation.arguments);
-            try ShapeBindings.bindProgram(&graph, parsed.options.dimension_bindings);
+            try ShapeBindings.bindProgram(allocator, &graph, parsed.options.dimension_bindings);
             const inputs = try Benchmark.prepareInputs(allocator, graph, parsed);
             var reference_interpreter = Cpu.Interpreter.init(allocator);
             const reference = try reference_interpreter.execute(graph, inputs);
@@ -439,7 +457,7 @@ pub fn Run(init: std.process.Init) !void {
         },
         .benchmark => |benchmark_invocation| {
             const parsed = try Benchmark.parseArguments(allocator, benchmark_invocation.arguments);
-            try ShapeBindings.bindProgram(&graph, parsed.options.dimension_bindings);
+            try ShapeBindings.bindProgram(allocator, &graph, parsed.options.dimension_bindings);
             const execution_graph = if (parsed.options.fusion) fused: {
                 const result = try Fusion.run(allocator, graph);
                 if (result.fused_groups == 0) return error.NoFusibleMapChains;
@@ -513,7 +531,7 @@ pub fn Run(init: std.process.Init) !void {
         },
         .benchmark_schedulers => |benchmark_invocation| {
             const parsed = try Benchmark.parseArguments(allocator, benchmark_invocation.arguments);
-            try ShapeBindings.bindProgram(&graph, parsed.options.dimension_bindings);
+            try ShapeBindings.bindProgram(allocator, &graph, parsed.options.dimension_bindings);
             const execution_graph = if (parsed.options.fusion) fused: {
                 const result = try Fusion.run(allocator, graph);
                 if (result.fused_groups == 0) return error.NoFusibleMapChains;
@@ -744,7 +762,7 @@ pub fn Run(init: std.process.Init) !void {
                 .{ .name = "height", .value = @intCast(image.height) },
                 .{ .name = "width", .value = @intCast(image.width) },
             };
-            try ShapeBindings.bindProgram(&graph, &bindings);
+            try ShapeBindings.bindProgram(allocator, &graph, &bindings);
             const inputs = [_]Cpu.Input{.{ .name = "pixels", .value = .{ .f32_array = image.pixels } }};
             var reference_interpreter = Cpu.Interpreter.init(allocator);
             const reference = try reference_interpreter.execute(graph, &inputs);
@@ -853,6 +871,7 @@ fn cpuValueElementCount(value: Cpu.Value) usize {
 test {
     _ = diagnostics;
     _ = tokens;
+    _ = token_printer;
     _ = lexer;
     _ = ast;
     _ = parser;

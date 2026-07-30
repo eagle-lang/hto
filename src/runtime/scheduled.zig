@@ -109,17 +109,13 @@ pub fn execute(
                 .gpu => {
                     const symbol = try allocator.dupeZ(u8, task.name);
                     const input_buffers = try allocator.alloc(Metal.Buffer, task.inputs.len);
-                    var dispatch_length: ?usize = null;
                     for (task.inputs, input_buffers) |buffer_id, *input_buffer| {
                         input_buffer.* = try ensureGpu(io, buffer_id, states, metal_session, &residency_metrics);
                         const count = states[@intCast(buffer_id)].element_count;
-                        if (count > 1) {
-                            if (dispatch_length) |expected| {
-                                if (expected != count) return error.MismatchedLengths;
-                            } else dispatch_length = count;
-                        }
+                        if (resolvedShapeElementCount(graph.bufferById(buffer_id).shape)) |expected|
+                            if (expected != count) return error.MismatchedLengths;
                     }
-                    const length = dispatch_length orelse return error.UnresolvedShape;
+                    const length = resolvedShapeElementCount(graph.bufferById(output_id).shape) orelse return error.UnresolvedShape;
                     if (states[output_index].gpu) |*old_buffer| old_buffer.deinit();
                     const output_scalar = containerScalar(graph.bufferById(output_id).type_expr) orelse return error.UnsupportedType;
                     const allocation_start = std.Io.Clock.Timestamp.now(io, .awake);
@@ -130,13 +126,12 @@ pub fn execute(
                     states[output_index].element_count = length;
                     states[output_index].residency = .gpu_only;
                     values[output_index] = null;
-                    const timing = try metal_session.runBuffers(
+                    const timing = try metal_session.runStructuredBuffers(
                         allocator,
                         symbol,
                         input_buffers,
                         states[output_index].gpu.?,
                         length,
-                        false,
                     );
                     gpu_host_ns += timing.host_ns;
                     gpu_device_ns += timing.gpu_ns;
@@ -281,6 +276,24 @@ pub fn execute(
         .device_switches = plan.device_switches,
         .residency = residency_metrics,
         .task_timings = try timings.toOwnedSlice(allocator),
+    };
+}
+
+fn resolvedShapeElementCount(shape: @import("../ast/ast.zig").Shape) ?usize {
+    return switch (shape) {
+        .scalar => 1,
+        .array => |dimension| switch (dimension) {
+            .constant => |value| std.math.cast(usize, value),
+            .symbolic => null,
+        },
+        .matrix => |matrix| switch (matrix.rows) {
+            .constant => |rows| switch (matrix.columns) {
+                .constant => |columns| std.math.cast(usize, rows *| columns),
+                .symbolic => null,
+            },
+            .symbolic => null,
+        },
+        .dynamic_array, .dynamic_matrix => null,
     };
 }
 

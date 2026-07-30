@@ -3,6 +3,9 @@ const std = @import("std");
 pub const Invocation = union(enum) {
     help,
     check: []const u8,
+    lexer: []const u8,
+    parser: []const u8,
+    ir: []const u8,
     inspect: []const u8,
     inspect_ast: []const u8,
     emit_llvm: []const u8,
@@ -61,6 +64,9 @@ pub fn parse(args: []const []const u8) ParseError!Invocation {
     }
     if (args.len >= 3) {
         if (args.len == 3 and std.mem.eql(u8, args[1], "check")) return .{ .check = args[2] };
+        if (args.len == 3 and std.mem.eql(u8, args[1], "lexer")) return .{ .lexer = args[2] };
+        if (args.len == 3 and std.mem.eql(u8, args[1], "parser")) return .{ .parser = args[2] };
+        if (args.len == 3 and std.mem.eql(u8, args[1], "ir")) return .{ .ir = args[2] };
         if (args.len == 3 and std.mem.eql(u8, args[1], "inspect")) return .{ .inspect = args[2] };
         if (args.len == 3 and std.mem.eql(u8, args[1], "inspect-ast")) return .{ .inspect_ast = args[2] };
         if (args.len == 3 and std.mem.eql(u8, args[1], "emit-llvm")) return .{ .emit_llvm = args[2] };
@@ -105,6 +111,9 @@ pub fn writeUsage(writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.writeAll(
         \\Usage:
         \\  hto check <source.hto>    Validate a program
+        \\  hto lexer <source.hto>    Print the token stream produced by the lexer
+        \\  hto parser <source.hto>   Print the abstract syntax tree produced by the parser
+        \\  hto ir <source.hto>       Print the lowered buffer-aware Graph IR
         \\  hto inspect <source.hto>  Print its buffer-aware task graph
         \\  hto inspect-ast <source.hto>
         \\                            Print the parsed abstract syntax tree
@@ -231,8 +240,14 @@ pub fn writeError(writer: *std.Io.Writer, err: anyerror) std.Io.Writer.Error!voi
     }
 }
 
-test "CLI parses check, inspect, and shorthand commands" {
+test "CLI parses compiler stages, inspection aliases, and shorthand commands" {
     const testing = std.testing;
+    const lexer = try parse(&.{ "hto", "lexer", "program.hto" });
+    try testing.expectEqualStrings("program.hto", lexer.lexer);
+    const parser = try parse(&.{ "hto", "parser", "program.hto" });
+    try testing.expectEqualStrings("program.hto", parser.parser);
+    const ir = try parse(&.{ "hto", "ir", "program.hto" });
+    try testing.expectEqualStrings("program.hto", ir.ir);
     const inspect = try parse(&.{ "hto", "inspect", "program.hto" });
     try testing.expectEqualStrings("program.hto", inspect.inspect);
     const inspect_ast = try parse(&.{ "hto", "inspect-ast", "program.hto" });

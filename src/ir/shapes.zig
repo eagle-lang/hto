@@ -59,7 +59,7 @@ pub fn prepareArguments(
 /// Resolves symbols in-place in the arena-owned Graph IR. Replacing symbolic
 /// dimensions with constants lets all existing backends share one validated
 /// execution contract without adding target-specific shape logic.
-pub fn bindProgram(graph: *GraphIR.ProgramIR, bindings: []const Binding) Error!void {
+pub fn bindProgram(allocator: std.mem.Allocator, graph: *GraphIR.ProgramIR, bindings: []const Binding) Error!void {
     for (bindings) |binding| {
         var matched = false;
         for (graph.buffers) |*buffer| bindShape(&buffer.shape, binding, &matched);
@@ -74,7 +74,64 @@ pub fn bindProgram(graph: *GraphIR.ProgramIR, bindings: []const Binding) Error!v
                 bindDimension(&shape.columns, binding, &matched);
             }
         };
+        for (graph.tasks) |*task| if (task.structured_body) |*body|
+            try bindBlock(allocator, body, binding, false);
         if (!matched) return Error.UnknownDimension;
+    }
+}
+
+fn bindBlock(
+    allocator: std.mem.Allocator,
+    block: *Ast.Block,
+    binding: Binding,
+    shadowed: bool,
+) Error!void {
+    for (block.statements) |statement| switch (statement.*) {
+        .variable => |*variable| try bindExpression(allocator, variable.initializer, binding, shadowed),
+        .assignment => |*assignment| {
+            try bindExpression(allocator, assignment.target, binding, shadowed);
+            try bindExpression(allocator, assignment.value, binding, shadowed);
+        },
+        .conditional => |*conditional| {
+            try bindExpression(allocator, conditional.condition, binding, shadowed);
+            try bindBlock(allocator, &conditional.then_block, binding, shadowed);
+            if (conditional.else_block) |*alternative| try bindBlock(allocator, alternative, binding, shadowed);
+        },
+        .loop => |*loop| {
+            try bindExpression(allocator, loop.start, binding, shadowed);
+            try bindExpression(allocator, loop.end, binding, shadowed);
+            const loop_shadows_binding = shadowed or std.mem.eql(u8, loop.index.name, binding.name);
+            try bindBlock(allocator, &loop.body, binding, loop_shadows_binding);
+        },
+        .return_value => |expression| if (expression) |value| try bindExpression(allocator, value, binding, shadowed),
+        .expression => |expression| try bindExpression(allocator, expression, binding, shadowed),
+    };
+}
+
+fn bindExpression(
+    allocator: std.mem.Allocator,
+    expression: *Ast.Expression,
+    binding: Binding,
+    shadowed: bool,
+) Error!void {
+    switch (expression.*) {
+        .name => |name| if (!shadowed and std.mem.eql(u8, name.name, binding.name)) {
+            expression.* = .{ .integer = .{
+                .value = try std.fmt.allocPrint(allocator, "{d}", .{binding.value}),
+                .span = name.span,
+            } };
+        },
+        .index => |index| {
+            try bindExpression(allocator, index.base, binding, shadowed);
+            for (index.indices) |value| try bindExpression(allocator, value, binding, shadowed);
+        },
+        .unary => |unary| try bindExpression(allocator, unary.operand, binding, shadowed),
+        .binary => |binary| {
+            try bindExpression(allocator, binary.left, binding, shadowed);
+            try bindExpression(allocator, binary.right, binding, shadowed);
+        },
+        .call => |call| for (call.arguments) |argument| try bindExpression(allocator, argument, binding, shadowed),
+        .integer, .floating, .boolean => {},
     }
 }
 

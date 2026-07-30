@@ -347,11 +347,25 @@ pub const Session = struct {
         length: usize,
         reduction: bool,
     ) Error!Timing {
+        return self.runBuffersImpl(allocator, symbol, inputs, output, length, reduction, true);
+    }
+
+    fn runBuffersImpl(
+        self: *Session,
+        allocator: std.mem.Allocator,
+        symbol: [:0]const u8,
+        inputs: []const Buffer,
+        output: Buffer,
+        length: usize,
+        reduction: bool,
+        validate_inputs_against_dispatch: bool,
+    ) Error!Timing {
         const handles = try allocator.alloc(?*anyopaque, inputs.len);
         for (inputs, handles) |input, *handle| {
             // Scalar task arguments are represented by one-element constant
             // buffers; container inputs must cover the complete dispatch.
-            if (input.element_count != 1 and input.element_count < length) return Error.MismatchedLengths;
+            if (validate_inputs_against_dispatch and input.element_count != 1 and input.element_count < length)
+                return Error.MismatchedLengths;
             if (input.scalar != output.scalar) return Error.UnsupportedType;
             handle.* = input.handle;
         }
@@ -669,26 +683,31 @@ pub const Session = struct {
         values: []?Cpu.Value,
     ) Error!KernelExecution {
         const output_id = task.output orelse return Error.UnsupportedSourceTask;
-        var length: ?usize = null;
+        const dispatch_length = resolvedShapeElementCount(graph.bufferById(output_id).shape) orelse return Error.UnresolvedShape;
         const input_buffers = try allocator.alloc(Buffer, task.inputs.len);
         var initialized: usize = 0;
         errdefer for (input_buffers[0..initialized]) |*buffer| buffer.deinit();
         for (task.inputs, input_buffers) |input_id, *buffer| {
             const value = values[@intCast(input_id)] orelse return Error.MissingValue;
             if (valueArrayLength(value)) |array_length| {
-                if (length) |expected| {
-                    if (expected != array_length) return Error.MismatchedLengths;
-                } else length = array_length;
+                if (resolvedShapeElementCount(graph.bufferById(input_id).shape)) |expected|
+                    if (expected != array_length) {
+                        log.err("structured input '{s}' has {d} elements; declared shape requires {d}", .{
+                            graph.bufferById(input_id).name,
+                            array_length,
+                            expected,
+                        });
+                        return Error.MismatchedLengths;
+                    };
             }
             buffer.* = try self.createValueBuffer(value);
             initialized += 1;
         }
         defer for (input_buffers) |*buffer| buffer.deinit();
-        const dispatch_length = length orelse return Error.UnresolvedShape;
         const output_scalar = containerScalar(graph.bufferById(output_id).type_expr) orelse return Error.UnsupportedType;
         var output_buffer = try self.createTypedBuffer(output_scalar, dispatch_length);
         defer output_buffer.deinit();
-        const timing = try self.runBuffers(allocator, symbol, input_buffers, output_buffer, dispatch_length, false);
+        const timing = try self.runBuffersImpl(allocator, symbol, input_buffers, output_buffer, dispatch_length, false, false);
         return .{
             .value = try self.readValue(allocator, output_buffer, false),
             .host_ns = timing.host_ns,
@@ -707,7 +726,7 @@ pub const Session = struct {
         output: Buffer,
         element_count: usize,
     ) Error!Timing {
-        return self.runBuffers(allocator, symbol, inputs, output, element_count, false);
+        return self.runBuffersImpl(allocator, symbol, inputs, output, element_count, false, false);
     }
 };
 
@@ -758,6 +777,24 @@ fn containerScalar(type_expression: Ast.TypeExpression) ?Ast.ScalarType {
     return switch (type_expression) {
         .scalar => |scalar| scalar,
         .array, .matrix => |child| containerScalar(child.*),
+    };
+}
+
+fn resolvedShapeElementCount(shape: Ast.Shape) ?usize {
+    return switch (shape) {
+        .scalar => 1,
+        .array => |dimension| switch (dimension) {
+            .constant => |value| std.math.cast(usize, value),
+            .symbolic => null,
+        },
+        .matrix => |matrix| switch (matrix.rows) {
+            .constant => |rows| switch (matrix.columns) {
+                .constant => |columns| std.math.cast(usize, rows *| columns),
+                .symbolic => null,
+            },
+            .symbolic => null,
+        },
+        .dynamic_array, .dynamic_matrix => null,
     };
 }
 

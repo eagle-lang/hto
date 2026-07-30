@@ -209,55 +209,44 @@ fn executeStructuredTask(
     var scalar_u64: ?u64 = null;
     var scalar_f64: [2]f64 = undefined;
     var scalar_f64_count: usize = 0;
-    var length: ?usize = null;
+    const count = resolvedShapeElementCount(output_buffer.shape) orelse return Error.UnresolvedShape;
     for (task.inputs) |input_id| {
         const value = values[@intCast(input_id)] orelse return Error.MissingValue;
+        const expected_count = resolvedShapeElementCount(graph.bufferById(input_id).shape);
         switch (value) {
             .f32_array => |array| {
                 if (array_count >= array_ids.len) return Error.UnsupportedSourceTask;
-                if (length) |expected| {
-                    if (expected != array.len) return Error.MismatchedLengths;
-                } else length = array.len;
+                try validateStructuredArrayLength(expected_count, array.len);
                 array_ids[array_count] = input_id;
                 array_count += 1;
             },
             .i32_array => |array| {
                 if (array_count >= array_ids.len) return Error.UnsupportedSourceTask;
-                if (length) |expected| {
-                    if (expected != array.len) return Error.MismatchedLengths;
-                } else length = array.len;
+                try validateStructuredArrayLength(expected_count, array.len);
                 array_ids[array_count] = input_id;
                 array_count += 1;
             },
             .u32_array => |array| {
                 if (array_count >= array_ids.len) return Error.UnsupportedSourceTask;
-                if (length) |expected| {
-                    if (expected != array.len) return Error.MismatchedLengths;
-                } else length = array.len;
+                try validateStructuredArrayLength(expected_count, array.len);
                 array_ids[array_count] = input_id;
                 array_count += 1;
             },
             .i64_array => |array| {
                 if (array_count >= array_ids.len) return Error.UnsupportedSourceTask;
-                if (length) |expected| {
-                    if (expected != array.len) return Error.MismatchedLengths;
-                } else length = array.len;
+                try validateStructuredArrayLength(expected_count, array.len);
                 array_ids[array_count] = input_id;
                 array_count += 1;
             },
             .u64_array => |array| {
                 if (array_count >= array_ids.len) return Error.UnsupportedSourceTask;
-                if (length) |expected| {
-                    if (expected != array.len) return Error.MismatchedLengths;
-                } else length = array.len;
+                try validateStructuredArrayLength(expected_count, array.len);
                 array_ids[array_count] = input_id;
                 array_count += 1;
             },
             .f64_array => |array| {
                 if (array_count >= array_ids.len) return Error.UnsupportedSourceTask;
-                if (length) |expected| {
-                    if (expected != array.len) return Error.MismatchedLengths;
-                } else length = array.len;
+                try validateStructuredArrayLength(expected_count, array.len);
                 array_ids[array_count] = input_id;
                 array_count += 1;
             },
@@ -280,7 +269,6 @@ fn executeStructuredTask(
             else => return Error.UnsupportedSourceTask,
         }
     }
-    const count = length orelse return Error.UnresolvedShape;
     const output_scalar = containerScalar(output_buffer.type_expr) orelse return Error.UnsupportedType;
     switch (output_scalar) {
         .f32 => {
@@ -571,6 +559,28 @@ fn containerScalar(type_expression: Ast.TypeExpression) ?Ast.ScalarType {
         .scalar => |scalar| scalar,
         .array, .matrix => |child| containerScalar(child.*),
     };
+}
+
+fn resolvedShapeElementCount(shape: Ast.Shape) ?usize {
+    return switch (shape) {
+        .scalar => 1,
+        .array => |dimension| switch (dimension) {
+            .constant => |value| std.math.cast(usize, value),
+            .symbolic => null,
+        },
+        .matrix => |matrix| switch (matrix.rows) {
+            .constant => |rows| switch (matrix.columns) {
+                .constant => |columns| std.math.cast(usize, rows *| columns),
+                .symbolic => null,
+            },
+            .symbolic => null,
+        },
+        .dynamic_array, .dynamic_matrix => null,
+    };
+}
+
+fn validateStructuredArrayLength(expected: ?usize, actual: usize) Error!void {
+    if (expected) |count| if (count != actual) return Error.MismatchedLengths;
 }
 
 fn requireI32Array(values: []?Cpu.Value, id: GraphIR.BufferId) Error![]const i32 {

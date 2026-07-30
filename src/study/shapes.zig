@@ -101,7 +101,7 @@ pub fn run(
             .{ .name = "k", .value = shape.k },
             .{ .name = "n", .value = shape.n },
         };
-        try ShapeBindings.bindProgram(&graph, &bindings);
+        try ShapeBindings.bindProgram(allocator, &graph, &bindings);
         const inputs = try Benchmark.generateInputs(allocator, graph, 1);
         const benchmark_options = Benchmark.Options{
             .warmups = options.warmups,

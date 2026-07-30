@@ -2,7 +2,7 @@ const std = @import("std");
 const Ast = @import("../ast/ast.zig");
 const GraphIR = @import("../ir/tir.zig");
 
-pub const Device = enum { cpu, gpu };
+pub const Device = enum { cpu, gpu, fgpa, tpu };
 
 pub const Policy = enum {
     cpu_only,
@@ -303,6 +303,7 @@ pub fn schedule(
 ) !Plan {
     if (policy == .heft or policy == .cpop)
         return scheduleRankedDag(allocator, graph, pipeline, policy, costs, options);
+
     var assignments = try std.ArrayList(Assignment).initCapacity(allocator, pipeline.tasks.len);
     var previous_device: ?Device = null;
     var estimated_total_ns: u64 = 0;
