@@ -2,6 +2,14 @@
 
 A heterogeneous task scheduler and compiler for data-parallel workloads. HTO compiles a declarative task graph language into native CPU kernels (via LLVM 21) and GPU compute shaders (via Metal), then schedules execution across both devices using cost-model-driven placement.
 
+## Motivation
+
+Modern hardware is heterogeneous — CPUs, GPUs, and specialized accelerators sit on the same die or behind the same memory bus, yet most programming models force developers to target each device separately. Frameworks like CUDA, Metal, and OpenCL expose low-level device-specific APIs, leaving the programmer responsible for data placement, transfer scheduling, and workload partitioning.
+
+HTO explores a different approach: a single declarative language where the programmer describes *what* computation to perform and *where* it could run, while the compiler and scheduler decide *how* to execute it efficiently. The goal is to build toward a unified programming model for heterogeneous architectures — one where adding a new backend (a different GPU vendor, an NPU, an FPGA) does not require rewriting application code.
+
+This project is research-driven, built to investigate cost-model-driven scheduling across CPU and GPU devices. It serves as a testbed for questions like: at what input size does GPU execution overtake CPU? How much does data transfer overhead erode GPU gains? Can hardware calibration produce scheduling decisions that outperform static heuristics? The calibration and benchmarking infrastructure exists specifically to measure and answer these questions empirically.
+
 ## Overview
 
 HTO defines a small language for expressing data-parallel operations — element-wise maps, reductions, and linear pipelines of tasks. Each task declares a device placement (`@cpu`, `@gpu`, or `@auto`), and the compiler lowers the entire program through a multi-stage pipeline:
@@ -192,7 +200,7 @@ src/
   root.zig        Top-level compilation and execution pipeline
   main.zig        Entry point
 examples/         HTO source files demonstrating language features
-scripts/          Helper scripts
+scripts/          Helper and demo scripts
 playground/       Web playground
 studio/           Visualization tooling
 ```
