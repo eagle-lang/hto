@@ -1,6 +1,9 @@
 # hto
 
-A heterogeneous task scheduler and compiler for data-parallel workloads. HTO compiles a declarative task graph language into native CPU kernels (via LLVM 21) and GPU compute shaders (via Metal), then schedules execution across both devices using cost-model-driven placement.
+A heterogeneous task scheduler and compiler for data-parallel workloads. HTO compiles a declarative task graph language into native CPU kernels (via LLVM 21) and GPU compute shaders (via Metal), then schedules execution across both devices using cost-model-driven placement. - 
+
+## Mini-update from me.
+This was an explored idea. I am going to revisit it for sure. This research has lead to start contributing to [modular](https://github.com/modular/modular) because they're solving the same problem of heterogenous programming/hardware. I am also digging into [MLIR](mlir.llvm.org) because it is a key building block for AI compilers.
 
 ## Motivation
 
